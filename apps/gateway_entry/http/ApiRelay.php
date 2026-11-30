@@ -22,9 +22,10 @@ final class ApiRelay
      * Forward to a fixed deployment-owned worker while preserving method, query and wire body.
      * @param Request $request Authorized framework request; not retained in callbacks.
      * @param string $target Native, Web or control backend selected by GatewayRoute.
+     * @param bool $inspectCodexLaunch Check native launch lineage on an apparent Web Responses request.
      * @return mixed Deferred response, or a setup error before any backend request.
      */
-    public static function forward(Request $request, string $target)
+    public static function forward(Request $request, string $target, bool $inspectCodexLaunch = false)
     {
         $connection = $request->RCresponse?->getConnection();
         $portKey = match ($target) {
@@ -38,9 +39,28 @@ final class ApiRelay
         }
         $port = (int) Config::get('gateway', $portKey);
         $query = (string) $request->queryString();
-        $url = 'http://127.0.0.1:' . $port . $request->path() . ($query === '' ? '' : '?' . $query);
-        self::start($connection, $url, (string) $request->method(), (array) $request->header(),
-            (string) $request->rawBody());
+        $path = $request->path() . ($query === '' ? '' : '?' . $query);
+        $method = (string) $request->method();
+        $headers = (array) $request->header();
+        $body = (string) $request->rawBody();
+        $send = static function (?array $selection) use ($connection, $port, $path, $method, $headers, $body): void {
+            if (!self::open($connection)) return;
+            if ($selection !== null) {
+                $native = NativeCliRequest::rewrite($body, $headers, $selection);
+                if ($native === null) {
+                    $connection->close(new Response(400, ResponseTransport::headers('application/json'), json_encode(
+                        ResponsesProtocol::error('Could not prepare the native Codex child request.', 'native_child_request_invalid')
+                    )));
+                    return;
+                }
+                $port = (int) Config::get('gateway', 'native_api_port');
+                $headers = $native['headers'];
+                $body = $native['body'];
+            }
+            self::start($connection, 'http://127.0.0.1:' . $port . $path, $method, $headers, $body);
+        };
+        if ($inspectCodexLaunch) NativeCliRequest::resolve($connection, $headers, $send);
+        else $send(null);
         self::deferConnectionClose($request);
         return new DeferredResponse($request);
     }

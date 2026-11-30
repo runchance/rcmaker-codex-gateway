@@ -8,7 +8,7 @@ use app\gateway\model\GatewayError;
 use app\gateway\model\ResponsesProtocol;
 use app\gateway_entry\http\ApiRelay;
 
-/** Shared route ownership for the ingress and its API backends; no task or database work. */
+/** Shared route ownership for the ingress and its API backends; no gateway task or database work. */
 final class GatewayRoute
 {
     /**
@@ -25,7 +25,11 @@ final class GatewayRoute
                 return $request->response('404 Not Found', 404);
             }
             $target = self::target($request, $controller, $action);
-            if ($application === 'gateway_entry') return ApiRelay::forward($request, $target);
+            if ($application === 'gateway_entry') {
+                $inspectCodexLaunch = $target === 'gateway' && $controller === Responses::class
+                    && in_array($action, ['create', 'compact'], true);
+                return ApiRelay::forward($request, $target, $inspectCodexLaunch);
+            }
             // A request on the wrong internal port must not execute work in the other pool.
             if ($application !== $target) return $request->response('404 Not Found', 404);
             return (new $controller())->{$action}($request, ...$arguments);
