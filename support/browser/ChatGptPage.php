@@ -2204,9 +2204,18 @@ const generationStop=()=>{
 // A visible unrecognized/ambiguous modal blocks Stop as well as idle acknowledgement.
 const generationStopConfirmation=()=>{
     const dialogs=[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],dialog[open]')]
-        .filter(el=>modelRendered(el)&&!el.closest(USER+','+ASSISTANT+',pre,code')
+        .filter(el=>{
+            if(!modelRendered(el)||el.closest(USER+','+ASSISTANT+',pre,code'))return false;
             // The native floating backend panel is a nonmodal dialog, not Stop confirmation.
-            &&!el.matches('[aria-modal="false"][data-quick-chat-drag-handle="true"][data-pip-obstacle="quick-chat"]'));
+            if(el.matches('[aria-modal="false"][data-quick-chat-drag-handle="true"][data-pip-obstacle="quick-chat"]'))return false;
+            // Radix popovers also use role=dialog. Ignore only an exact popover
+            // with one usable editor outside it and no modal lock on that editor.
+            if(!el.matches('div[role="dialog"][data-slot="popover-content"][data-state="open"]:not([aria-modal="true" i])')
+                ||!el.parentElement?.hasAttribute('data-radix-popper-content-wrapper')
+                ||document.body?.hasAttribute('data-scroll-locked')||el.querySelector('[data-testid="stop-button"]'))return true;
+            const editors=[...document.querySelectorAll(COMPOSER)].filter(modelRendered);
+            return editors.length!==1||el.contains(editors[0])||getComputedStyle(editors[0]).pointerEvents==='none';
+        });
     if(dialogs.length!==1)return {present:dialogs.length>0,button:null};
     const dialog=dialogs[0],norm=value=>String(value||'').replace(/\s+/g,' ').trim();
     const titles=[norm(dialog.getAttribute('aria-label'))];
