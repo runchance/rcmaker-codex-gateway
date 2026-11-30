@@ -6729,9 +6729,10 @@ JS;
                             'The saved Web chat identity could not be confirmed.');
                         return;
                     }
-                    // The first exact ACK establishes the page identity once. Later native edits
-                    // use that URL, so rendering/collapsing historical ACK rows cannot block progress.
-                    $expected = ['url'=>$url];
+                    // Pin the confirmed URL for further reads and native keys while retaining
+                    // the current steering policy. The historical stage ACK is needed only once.
+                    $expected['url'] = $url;
+                    unset($expected['stage_ack']);
                     if ($stageAck !== '' && empty($this->chatGptTurns[$responseId]['multipart_chat_url'])) {
                         $owner = $this->chatGptTurns[$responseId];
                         try {
