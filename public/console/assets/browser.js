@@ -54,10 +54,11 @@
     }
     function isWorkingPage(page) {
         return !isClosingPage(page) && workingTurnStatuses.has(page.turn_status)
-            && page.surface_status !== 'needs_attention';
+            && page.surface_status !== 'needs_attention' && !page.web_paused_waiting_for_tools;
     }
     function pageStatusLabel(page) {
         if (isClosingPage(page)) return I18n.t('正在关闭');
+        if (page.web_paused_waiting_for_tools) return I18n.t('网页已停止，等待工具回执');
         return I18n.t(labels[page.surface_status === 'needs_attention' ? page.surface_status : page.turn_status]
             || labels[page.surface_status] || I18n.t('等待中'));
     }
@@ -74,7 +75,9 @@
             page_incomplete: '此页面的任务尚未完整结束，暂不能关闭。',
             page_tools_pending: '任务仍有工具调用或回执等待完成，暂不能关闭页面。'
         };
-        if (page.close_blocker_code) return I18n.t(reasons[page.close_blocker_code] || '此页面暂不能关闭。');
+        const blocker = page.web_paused_waiting_for_tools && page.close_blocker_code === 'page_active'
+            ? 'page_tools_pending' : page.close_blocker_code;
+        if (blocker) return I18n.t(reasons[blocker] || '此页面暂不能关闭。');
         if (page.closable && pendingClosures.size >= 5) {
             return I18n.t('正在等待已请求关闭的页面，完成后可继续关闭其他页面。');
         }
@@ -164,7 +167,8 @@
     }
     function renderTabs(pages) {
         const signature = JSON.stringify(pages.map(page => [page.surface_id, pageTitle(page),
-            page.turn_status, page.surface_status, page.closable, page.close_blocker_code, isClosingPage(page), pendingClosures.get(page.surface_id)?.phase]))
+            page.turn_status, page.surface_status, page.web_paused_waiting_for_tools, page.closable, page.close_blocker_code,
+            isClosingPage(page), pendingClosures.get(page.surface_id)?.phase]))
             + '|' + selectedSurfaceId + '|' + closingSurfaceId + '|' + pendingClosures.size;
         if (signature === lastTabsSignature) return;
         lastTabsSignature = signature;

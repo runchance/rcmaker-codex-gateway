@@ -1114,6 +1114,7 @@ window.GatewayTranslations = {
     "网页报告附件错误": "The page reported an attachment error",
     "发现重复附件": "Duplicate attachments detected",
     "已收到停止，等待已接受的工具调用完成": "Stop received; waiting for accepted tool calls to finish",
+    "网页已停止，等待工具回执": "Web chat paused, waiting for tool results",
     "已收到续发需求，保留工具调用并等待衔接": "Follow-up received; preserving tool calls before continuing",
     "新需求已登记，等待当前工具回执": "New instructions saved; waiting for current tool receipts",
     "正在衔接新的用户需求": "Preparing the new user instructions",

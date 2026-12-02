@@ -247,7 +247,7 @@ final class TaskLedger
 
     /**
      * Avoid repeating a confirmed Web pause while the exact stopped generation awaits host receipts.
-     * @param array $expected Current fenced execution. @return bool True only for its exact page/owner.
+     * @param array $expected Current turn and fenced surface. @return bool True only for its exact page/owner.
      */
     public static function userStopPagePaused(array $expected): bool
     {
@@ -4034,7 +4034,8 @@ final class TaskLedger
         $surfaces = $db->table('gateway_browser_surfaces AS s')->join('gateway_tasks AS t', 't.id', 's.task_id')
             ->where('t.native_parent_thread_id', null)->where('s.status', '<>', 'retired')
             ->order([['s.created_at', 'ASC'], ['s.id', 'ASC']])->limit(self::MAX_SURFACES)
-            ->select('s.id,s.task_id,s.epoch_id,s.status,s.url,s.created_at,s.retired_at');
+            ->select('s.id,s.task_id,s.epoch_id,s.status,s.url,s.created_at,s.retired_at,'
+                . 's.target_id,s.document_nonce,s.owner_incarnation,s.fencing_version');
         if (!is_array($surfaces)) throw new GatewayError('storage_unavailable', '任务页面列表暂不可读取。', 503);
         $requestedClosing = [];
         if ($closingSurfaceIds !== []) {
@@ -4074,6 +4075,10 @@ final class TaskLedger
             if ($title === '') $title = $threadId !== '' ? mb_substr($threadId, 0, 80) : '任务 ' . mb_substr($taskId, -8);
             $isClosing = (string) $surface['status'] === 'retired';
             $closeBlocker = $isClosing ? 'page_closing' : self::idleSurfaceCloseBlockerUnlocked($db, $task, $surface, $turn);
+            $webPausedWaitingForTools = ($turn['error_code'] ?? null) === 'CODEX_USER_STOP_WAITING_TOOLS'
+                && $surface['status'] === 'busy' && $surface['epoch_id'] === $task['current_epoch_id']
+                && $turn['epoch_id'] === $surface['epoch_id'] && in_array($turn['status'], self::ACTIVE_TURNS, true)
+                && self::userStopPagePaused(['turn' => $turn, 'surface' => $surface]);
             $items[] = [
                 'surface_id' => (string) $surface['id'],
                 'task_id' => $taskId,
@@ -4083,6 +4088,7 @@ final class TaskLedger
                 'status' => (string) $surface['status'],
                 'surface_status' => (string) $surface['status'],
                 'turn_status' => is_array($turn) ? (string) $turn['status'] : null,
+                'web_paused_waiting_for_tools' => $webPausedWaitingForTools,
                 'url' => (string) $surface['url'],
                 'closing' => $isClosing,
                 'closable' => $closeBlocker === null,
