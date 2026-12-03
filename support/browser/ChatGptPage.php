@@ -1038,13 +1038,28 @@ return {ok:true,keywords,text:composerText(composer)};
 JS);
     }
 
-    /** Connector rows exposed by mention autocomplete, matched against the full configured name. */
-    public static function connectorMenuExpression(string $connectorName): string
+    /**
+     * Read the mention menu for the configured Connector.
+     * @param string $connectorName Full configured name.
+     * @param ?string $searchUrl During a delayed steering read, require the original URL and untouched search.
+     * @return string Read-only menu observation.
+     */
+    public static function connectorMenuExpression(string $connectorName, ?string $searchUrl = null): string
     {
         $name = json_encode($connectorName, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        return self::wrap(str_replace('__CONNECTOR__', $name, <<<'JS'
+        $searchGuard = '';
+        if ($searchUrl !== null) {
+            $searchGuard = 'const searchUrl=' . json_encode($searchUrl, JSON_THROW_ON_ERROR) . ";\n" . <<<'JS'
+const searchEditors=[...document.querySelectorAll(COMPOSER)].filter(visible);
+const searchQuery=name.startsWith('RCMAKER ')?'@RCMAKER':'@codex';
+if(location.href!==searchUrl||searchEditors.length!==1||composerText(searchEditors[0]).trim()!==searchQuery)
+    return {open:false,visible_count:0,exact_count:0};
+JS;
+            $searchGuard .= "\n";
+        }
+        return self::wrap(strtr(<<<'JS'
 const name=__CONNECTOR__;
-const rows=[...document.querySelectorAll('.__menu-item[tabindex="0"],[data-mention-list-scroll-area] button[data-list-navigation-item="true"]')].filter(visible);
+__SEARCH_GUARD__const rows=[...document.querySelectorAll('.__menu-item[tabindex="0"],[data-mention-list-scroll-area] button[data-list-navigation-item="true"]')].filter(visible);
 const title=el=>String((el.innerText||el.textContent||'').split('\n')[0]||'').replace(/\s+/g,' ').trim();
 const titles=rows.map(title);
 // The current mention list can render the same Connector name twice inside one button
@@ -1057,7 +1072,7 @@ return {open:rows.length>0,visible_count:rows.length,exact_count:exact.length,ex
 exact_navigation_button:exact.length===1&&exact[0].row.matches('[data-mention-list-scroll-area] button[data-list-navigation-item="true"]'),
 exact_highlighted:exact.length===1&&(exact[0].row.hasAttribute('data-highlighted')||exact[0].row.getAttribute('aria-current')==='true'),
 highlighted_index:highlighted.length===1?highlighted[0]:-1,highlighted_title:highlighted.length===1?titles[highlighted[0]]:null,titles};
-JS));
+JS, ['__CONNECTOR__'=>$name, '__SEARCH_GUARD__'=>$searchGuard]));
     }
 
     /** Activate exactly one matching connector row after connectorMenuExpression proves uniqueness. */

@@ -57,6 +57,8 @@ final class BrowserRuntime
     private const TASK_SEND_READY_SECONDS = 60.0;
     /** App catalog loading and native selection rendering are asynchronous, within the turn deadline. */
     private const TASK_CONNECTOR_READY_SECONDS = 60.0;
+    /** A live update may keep its original mention while the source response and catalog settle. */
+    private const TASK_STEERING_CONNECTOR_GRACE_SECONDS = 360.0;
     /** Allow for CDP inspection, page reload and Stop confirmation within preparation. */
     private const TASK_PREVIOUS_PAGE_STOP_SECONDS = 90;
     /** First-profile recovery requires a continuous absence of initialization progress. */
@@ -4398,8 +4400,16 @@ JS;
         return true;
     }
 
-    /** Reject callbacks after another steer, compaction, cancellation or session claim wins. */
-    private function steeringSessionOwns(string $responseId, string $sessionId, ?string $submitDocument = null): bool
+    /**
+     * Reject callbacks after another steer, compaction, cancellation or session claim wins.
+     * @param string $responseId Exact queued response. @param string $sessionId Its browser session.
+     * @param ?string $submitDocument Require the document and its committed native send intent.
+     * @param ?string $unsentDocument Retain the pre-send check and require this exact document and target.
+     * @return bool Whether the same queued update or send intent is still owned.
+     * @throws GatewayError When durable execution metadata is unavailable.
+     */
+    private function steeringSessionOwns(string $responseId, string $sessionId, ?string $submitDocument = null,
+        ?string $unsentDocument = null): bool
     {
         $session = $this->taskSessions[$sessionId] ?? null;
         if (!is_array($session) || ($session['response_id'] ?? '') !== $responseId) return false;
@@ -4410,6 +4420,9 @@ JS;
             && empty($ledger['turn']['error_code']) && in_array($job['status'], ['queued', 'running'], true)
             && $surface['owner_incarnation'] === $session['owner_incarnation']
             && (int) $surface['fencing_version'] === (int) $session['fencing_version']
+            && ($unsentDocument === null || ($surface['document_nonce'] === $unsentDocument
+                && $surface['session_id'] === $sessionId && $surface['target_id'] === ($session['target_id'] ?? null)
+                && empty($job['accepted_at'])))
             && ($submitDocument === null
                 ? $ledger['turn']['status'] === 'queued' && empty($job['submit_intent_at'])
                 : $ledger['turn']['status'] === 'submit_intent' && !empty($job['submit_intent_at'])
@@ -6827,35 +6840,43 @@ JS;
             array_keys($facts), array_values($facts))) . ']';
     }
 
-    /** Observe one preparation document; delayed menu callbacks cannot touch its refreshed replacement. */
+    /**
+     * Observe one preparation document. For a live update, allow a bounded read-only grace period
+     * for the original menu to render while retaining the same draft, document and send gate.
+     * @param ?string $steeringSearchUrl Exact URL of a live update's original search during grace.
+     */
     private function waitTaskConnectorMenu(string $responseId, string $connectorName, int $attempt, float $deadline,
-        ?string $expectedNonce = null, ?callable $isCurrent = null): void
+        ?string $expectedNonce = null, ?callable $isCurrent = null, ?string $steeringSearchUrl = null): void
     {
         if ($isCurrent !== null && !$isCurrent()) return;
         if (!isset($this->chatGptTurns[$responseId])) return;
         if (!empty($this->chatGptTurns[$responseId]['connector_catalog_refresh_pending'])) return;
         $expectedNonce ??= (string) ($this->chatGptTurns[$responseId]['document_nonce'] ?? '');
         if (($this->chatGptTurns[$responseId]['document_nonce'] ?? '') !== $expectedNonce) return;
-        $this->evaluateTask($responseId, WebModelPage::connectorMenuExpression($connectorName),
-            function ($error, $menu) use ($responseId, $connectorName, $attempt, $deadline, $expectedNonce, $isCurrent): void {
+        $this->evaluateTask($responseId, WebModelPage::connectorMenuExpression($connectorName, $steeringSearchUrl),
+            function ($error, $menu) use ($responseId, $connectorName, $attempt, $deadline, $expectedNonce, $isCurrent,
+                $steeringSearchUrl): void {
                 if ($isCurrent !== null && !$isCurrent()) return;
                 if (!isset($this->chatGptTurns[$responseId])) return;
                 if (!empty($this->chatGptTurns[$responseId]['connector_catalog_refresh_pending'])
                     || ($this->chatGptTurns[$responseId]['document_nonce'] ?? '') !== $expectedNonce) return;
-                if ($error === null && is_array($menu)) {
+                $remaining = $deadline - microtime(true);
+                if ($error === null && is_array($menu) && ($steeringSearchUrl === null || $remaining > 0.0)) {
                     $count = (int) ($menu['exact_count'] ?? 0);
                     if ($count > 1) {
                         $this->taskFailTurn($responseId, 'CHATGPT_CONNECTOR_DUPLICATE', 'ChatGPT 工具连接器菜单出现了重复的同名项目。');
                         return;
                     }
                     if ($count === 1) {
-                        $this->activateTaskConnectorChoice($responseId, $connectorName, 0, $isCurrent);
+                        $this->activateTaskConnectorChoice($responseId, $connectorName, 0, $isCurrent, $steeringSearchUrl);
                         return;
                     }
                 }
-                if (microtime(true) < $deadline) {
-                    $delay = ($this->chatGptTurns[$responseId]['web_chat']['mode'] ?? '') === 'regular' ? 0.5 : 0.25;
-                    Timer::add($delay, fn() => $this->waitTaskConnectorMenu($responseId, $connectorName, $attempt, $deadline, $expectedNonce, $isCurrent), null, false);
+                if ($remaining > 0.0) {
+                    $delay = $steeringSearchUrl !== null ? min(2.0, $remaining)
+                        : (($this->chatGptTurns[$responseId]['web_chat']['mode'] ?? '') === 'regular' ? 0.5 : 0.25);
+                    Timer::add($delay, fn() => $this->waitTaskConnectorMenu($responseId, $connectorName, $attempt,
+                        $deadline, $expectedNonce, $isCurrent, $steeringSearchUrl), null, false);
                     return;
                 }
                 $turn = $this->chatGptTurns[$responseId] ?? null;
@@ -6875,10 +6896,33 @@ JS;
                     // An unavailable Connector is not evidence that the source stopped.
                     // Keep the document and never reload or replace it from this observer.
                     try {
-                        if ($this->steeringSessionOwns($responseId, (string) $turn['session_id'])) {
-                            $this->taskFailTurn($responseId, 'CHATGPT_CONNECTOR_UNAVAILABLE',
-                                'The exact connector was unavailable in the original Web chat. The update remains unsent.', true);
+                        $sessionId = (string) $turn['session_id'];
+                        if (!$this->steeringSessionOwns($responseId, $sessionId, unsentDocument: $expectedNonce)) return;
+                        $graceDeadline = min((float) $turn['deadline'], $deadline + self::TASK_STEERING_CONNECTOR_GRACE_SECONDS);
+                        if ($steeringSearchUrl === null && microtime(true) < $graceDeadline) {
+                            $surface = TaskLedger::pollExecution($responseId)['surface'];
+                            $url = (string) $surface['url'];
+                            if ($this->taskChatMatches($responseId, $url)) {
+                                $searchAttempt = $turn['connector_attempt'] ?? null;
+                                $stillSearching = function () use ($responseId, $sessionId, $expectedNonce, $isCurrent, $searchAttempt): bool {
+                                    $current = $this->chatGptTurns[$responseId] ?? [];
+                                    if (empty($current['connector_preparing']) || ($current['connector_attempt'] ?? null) !== $searchAttempt
+                                        || ($isCurrent !== null && !$isCurrent())) return false;
+                                    try { return $this->steeringSessionOwns($responseId, $sessionId, unsentDocument: $expectedNonce); }
+                                    catch (GatewayError $failure) {
+                                        self::recordQuietBrowserFailure('steering_connector_ownership_read_failed', $failure);
+                                        return false;
+                                    }
+                                };
+                                self::writeBrowserDiagnostic(['event'=>'steering_connector_menu_delayed',
+                                    'command_id'=>(int) $turn['command_id'], 'visible_count'=>(int) ($menu['visible_count'] ?? 0)]);
+                                $this->waitTaskConnectorMenu($responseId, $connectorName, 3, $graceDeadline, $expectedNonce,
+                                    $stillSearching, $url);
+                                return;
+                            }
                         }
+                        $this->taskFailTurn($responseId, 'CHATGPT_CONNECTOR_UNAVAILABLE',
+                            'The exact connector was unavailable in the original Web chat. The update remains unsent.', true);
                     } catch (GatewayError $failure) {
                         $this->taskFailTurn($responseId, $failure->errorCode, $failure->getMessage(), true);
                     }
@@ -7236,13 +7280,14 @@ JS;
         $this->confirmTaskEditor($responseId);
     }
 
-    /** Activate the exact task Connector through the menu's native keyboard owner; preserve an optional saved-chat fence. */
-    private function activateTaskConnectorChoice(string $responseId, string $connectorName, int $step, ?callable $isCurrent = null): void
+    /** Activate the exact task Connector, preserving any saved-chat fence and delayed search evidence. */
+    private function activateTaskConnectorChoice(string $responseId, string $connectorName, int $step,
+        ?callable $isCurrent = null, ?string $steeringSearchUrl = null): void
     {
         if ($isCurrent !== null && !$isCurrent()) return;
         if (!isset($this->chatGptTurns[$responseId])) return;
-        $this->evaluateTask($responseId, WebModelPage::connectorMenuExpression($connectorName),
-            function ($error, $menu) use ($responseId, $connectorName, $step, $isCurrent): void {
+        $this->evaluateTask($responseId, WebModelPage::connectorMenuExpression($connectorName, $steeringSearchUrl),
+            function ($error, $menu) use ($responseId, $connectorName, $step, $isCurrent, $steeringSearchUrl): void {
                 if ($isCurrent !== null && !$isCurrent()) return;
                 if (!isset($this->chatGptTurns[$responseId])) return;
                 if ($error !== null || !is_array($menu) || (int) ($menu['exact_count'] ?? 0) !== 1) {
@@ -7268,19 +7313,21 @@ JS;
                     return;
                 }
                 $this->evaluateTask($responseId, WebModelPage::focusComposerExpression(),
-                    function ($focusError, $focused) use ($responseId, $connectorName, $step, $isCurrent): void {
+                    function ($focusError, $focused) use ($responseId, $connectorName, $step, $isCurrent, $steeringSearchUrl): void {
                         if ($isCurrent !== null && !$isCurrent()) return;
                         if ($focusError !== null || !is_array($focused) || empty($focused['ok'])) {
                             $this->taskFailTurn($responseId, 'CHATGPT_CONNECTOR_SELECTION_FAILED', '工具连接器菜单打开后输入框无法保持键盘焦点。');
                             return;
                         }
-                        $this->dispatchTaskKey($responseId, 'ArrowDown', function ($keyError) use ($responseId, $connectorName, $step, $isCurrent): void {
+                        $this->dispatchTaskKey($responseId, 'ArrowDown', function ($keyError) use ($responseId, $connectorName,
+                            $step, $isCurrent, $steeringSearchUrl): void {
                             if ($isCurrent !== null && !$isCurrent()) return;
                             if ($keyError !== null) {
                                 $this->taskFailTurn($responseId, 'CHATGPT_CONNECTOR_SELECTION_FAILED', '工具连接器菜单键盘导航未完成。');
                                 return;
                             }
-                            Timer::add(0.05, fn() => $this->activateTaskConnectorChoice($responseId, $connectorName, $step + 1, $isCurrent), null, false);
+                            Timer::add(0.05, fn() => $this->activateTaskConnectorChoice($responseId, $connectorName,
+                                $step + 1, $isCurrent, $steeringSearchUrl), null, false);
                         });
                     });
             });
