@@ -775,7 +775,7 @@ final class ToolBroker
     }
 
     /**
-     * Plan a full native request after an inert import or legacy regular-page replacement failed.
+     * Plan full native history for an unsent replacement or a settled child whose page closed.
      * Reads only: history selection and physical budget planning never hold the SQLite writer lock.
      * Native effort controls remain attached when refreshing this plan's capacity snapshot.
      * @param array $spec Incoming native request; routing and receipt ownership remain authoritative.
@@ -821,9 +821,14 @@ final class ToolBroker
         $spec['budget'] = ContextRecovery::applyObservedMessageLimitUnlocked($spec, $spec['budget']);
         $receiptSource = $source['job'];
         $receiptSource['transport_context_json'] = $spec['full_context_json'] ?? $spec['context_json'];
+        if (!empty($source['retired_subagent'])
+            && !self::retiredSubagentKeepsAssignments($source['job']['context_json'], $receiptSource['transport_context_json'])) return null;
         if (!self::hasCompleteReceiptHistory($source['binding'], $receiptSource, $callIds)) return null;
         $requestHash = self::failedRegularAdmissionRequestHash($spec);
-        if (TaskWebChat::state($taskId)['mode'] === 'regular') {
+        if (!empty($source['retired_subagent'])) {
+            $spec['recovery_preview_prefix'] = TaskWebChat::withInitialBindingMarker('', $responseId, $taskId, true);
+            if (LunaCheckpoint::enabled($spec)) $spec['checkpoint_marker'] = LunaCheckpoint::marker($spec);
+        } elseif (TaskWebChat::state($taskId)['mode'] === 'regular') {
             $spec['recovery_preview_prefix'] = '<rcmaker_chat_binding>'.$responseId."</rcmaker_chat_binding>\n";
         }
         $inertImport = !empty($source['inert_import']);
@@ -855,10 +860,10 @@ final class ToolBroker
         $receiptSource['transport_context_json'] = $spec['full_context_json'] ?? $spec['context_json'];
         if (!self::hasCompleteReceiptHistory($source['binding'], $receiptSource)) return $spec;
         foreach (['budget','context_json','transport_context_json','full_context_json','imported_budget_context_json',
-            'imported_prompt_turn_token','prompt','continuation_source_response_id'] as $field) {
+            'imported_prompt_turn_token','prompt','continuation_source_response_id','checkpoint_marker'] as $field) {
             if (array_key_exists($field, $prepared['spec'])) $spec[$field] = $prepared['spec'][$field];
         }
-        // This exact failed parent supplied history, not authority to revive its capability.
+        // The verified source supplies history only. Its capability stays terminal.
         // The new human request receives a new turn/binding through the existing reservation.
         if (($spec['previous_response_id'] ?? null) === $source['job']['id']) $spec['previous_response_id'] = null;
         $spec['browser_lease_key'] = hash('sha256', (string)$spec['browser_lease_key']
@@ -893,25 +898,29 @@ final class ToolBroker
         ]));
     }
 
-    /** Read the exact inert import or failed unsent replacement, rejecting live work and changed owners. */
+    /** Read the exact closed or unsent source, rejecting live work and changed owners. */
     private static function failedRegularAdmissionSource(string $taskId, ?array $spec = null): ?array
     {
         $chat = TaskWebChat::state($taskId);
         $db = SDB(null, 'medoo', 'sqlite');
         if ($spec !== null) {
-            $inert = ResponseJob::latestForTaskUnlocked($taskId);
-            if (is_array($inert) && ContextRecovery::canReimportFailedStagingUnlocked($spec, $inert)) {
-                $binding = empty($inert['mcp_binding_id']) ? null
-                    : $db->table('gateway_mcp_bindings')->where('id', $inert['mcp_binding_id'])->find();
-                $turn = $db->table('gateway_task_turns')->where('id', $inert['durable_turn_id'])->find();
+            $latest = ResponseJob::latestForTaskUnlocked($taskId);
+            if (is_array($latest) && ContextRecovery::canReimportFailedStagingUnlocked($spec, $latest)) {
+                $binding = empty($latest['mcp_binding_id']) ? null
+                    : $db->table('gateway_mcp_bindings')->where('id', $latest['mcp_binding_id'])->find();
+                $turn = $db->table('gateway_task_turns')->where('id', $latest['durable_turn_id'])->find();
                 if (is_array($binding) && is_array($turn) && $binding['task_id'] === $taskId
-                    && $binding['turn_id'] === $inert['durable_turn_id'] && $binding['current_response_id'] === $inert['id']) {
-                    return ['job'=>$inert, 'binding'=>$binding, 'inert_import'=>true,
+                    && $binding['turn_id'] === $latest['durable_turn_id'] && $binding['current_response_id'] === $latest['id']) {
+                    return ['job'=>$latest, 'binding'=>$binding, 'inert_import'=>true,
                         'hash'=>hash('sha256', ContextHistory::canonical([
-                            'response'=>self::retryContextFingerprint($inert, $binding),
-                            'error'=>$inert['error_json'], 'chat'=>$chat, 'turn'=>$turn,
+                            'response'=>self::retryContextFingerprint($latest, $binding),
+                            'error'=>$latest['error_json'], 'chat'=>$chat, 'turn'=>$turn,
                         ]))];
                 }
+            }
+            if ($chat['mode'] === 'temporary' && empty($chat['conversation_id']) && is_array($latest)
+                && !empty($spec['budget']['native_subagent'])) {
+                return self::retiredSubagentAdmissionSource($spec, $latest, $chat);
             }
         }
         if ($chat['mode'] !== 'regular' || !empty($chat['conversation_id'])) return null;
@@ -946,6 +955,89 @@ final class ToolBroker
             'event'=>$event, 'chat'=>$chat, 'turn'=>array_intersect_key($turn,
                 array_flip(['id','task_id','response_id','status','error_code','generation_id'])),
         ]))];
+    }
+
+    /** Prove a new assignment to the same settled native child after its temporary page closed. */
+    private static function retiredSubagentAdmissionSource(array $spec, array $job, array $chat): ?array
+    {
+        $taskId = $chat['task_id'];
+        $child = $spec['budget']['native_subagent'];
+        if (($child['deferred'] ?? true) || ($child['thread_id'] ?? null) !== $spec['thread_id']
+            || !CodexCancellation::uuid((string)($spec['turn_id'] ?? ''))
+            || $job['task_id'] !== $taskId || $job['status'] !== 'completed' || $job['terminal_type'] !== 'response.completed'
+            || $job['operation_kind'] !== 'response' || $job['round_kind'] !== 'text'
+            || empty($job['mcp_binding_id']) || empty($job['context_json'])) return null;
+
+        $db = SDB(null, 'medoo', 'sqlite');
+        $task = $db->table('gateway_tasks')->where('id', $taskId)->find();
+        if (!is_array($task) || $task['status'] !== 'active' || $task['current_epoch_id'] !== $job['epoch_id']
+            || $task['owner_key'] !== $spec['browser_owner_key'] || $task['thread_id'] !== $spec['thread_id']
+            || $task['client_id'] !== $spec['client_id'] || $task['branch_id'] !== $spec['branch_id']
+            || $task['native_parent_thread_id'] !== $child['parent_thread_id']
+            || $task['native_agent_path'] !== $child['agent_path']) return null;
+        $epoch = $db->table('gateway_task_epochs')->where('id', $task['current_epoch_id'])->where('task_id', $taskId)->find('status');
+        $surface = $db->table('gateway_browser_surfaces')->where('id', $job['surface_id'])->where('task_id', $taskId)
+            ->where('epoch_id', $job['epoch_id'])->find('status,target_id,session_id,fencing_version');
+        $retirement = $db->table('gateway_surface_retirements')->where('surface_id', $job['surface_id'])->where('task_id', $taskId)
+            ->find('state,updated_at');
+        if (($epoch['status'] ?? null) !== 'retired' || ($surface['status'] ?? null) !== 'retired'
+            || !empty($surface['target_id']) || !empty($surface['session_id']) || ($retirement['state'] ?? null) !== 'closed') return null;
+
+        $turn = $db->table('gateway_task_turns')->where('id', $job['durable_turn_id'])->where('task_id', $taskId)
+            ->where('epoch_id', $job['epoch_id'])->where('surface_id', $job['surface_id'])->find('status,response_id,client_turn_id,generation_id');
+        $binding = $db->table('gateway_mcp_bindings')->where('id', $job['mcp_binding_id'])->where('task_id', $taskId)
+            ->where('turn_id', $job['durable_turn_id'])->find();
+        if (($turn['status'] ?? null) !== 'committed' || $turn['response_id'] !== $job['id']
+            || !CodexCancellation::uuid((string)$turn['client_turn_id']) || $turn['client_turn_id'] === $spec['turn_id']
+            || $turn['generation_id'] !== $job['generation_id'] || ($binding['status'] ?? null) !== 'completed'
+            || $binding['current_response_id'] !== $job['id']) return null;
+
+        // A recorded closure only covers that surface. Other live work for this
+        // child must settle before its new binding can use an archived view.
+        $blockers = [
+            $db->table('gateway_response_jobs')->where('task_id', $taskId)->where('status', 'IN', ['queued','running'])->count(),
+            $db->table('gateway_task_turns')->where('task_id', $taskId)
+                ->where('status', 'IN', ['queued','submit_intent','submitted','running','needs_attention'])->count(),
+            $db->table('gateway_browser_surfaces')->where('task_id', $taskId)->where('status', '<>', 'retired')->count(),
+            $db->table('gateway_surface_retirements')->where('task_id', $taskId)->where('state', '<>', 'closed')->count(),
+            $db->table('gateway_context_checkpoints')->where('task_id', $taskId)->where('state', 'generating')->count(),
+            $db->table('gateway_mcp_bindings')->where('task_id', $taskId)->where('status', 'IN', ['awaiting_start','running'])->count(),
+            $db->table('gateway_mcp_activities AS a')->join('gateway_mcp_bindings AS b', 'b.id', 'a.binding_id')
+                ->where('b.task_id', $taskId)->where('a.status', 'active')->count('a.id'),
+            $db->table('gateway_tool_invocations')->where('task_id', $taskId)
+                ->where('status', 'IN', ['registered','delivered','unknown'])->count(),
+            $db->table('gateway_tool_invocations')->where('task_id', $taskId)
+                ->where('status', 'completed')->where('result_delivered_at', null)->count(),
+        ];
+        foreach ($blockers as $count) {
+            if (!is_numeric($count)) throw new GatewayError('storage_unavailable', 'Subagent recovery evidence is unavailable.', 503);
+            if ((int)$count !== 0) return null;
+        }
+        return ['job'=>$job, 'binding'=>$binding, 'retired_subagent'=>true,
+            'hash'=>hash('sha256', ContextHistory::canonical([
+                'response'=>self::retryContextFingerprint($job, $binding), 'chat'=>$chat, 'turn'=>$turn,
+                'surface'=>$surface, 'retirement'=>$retirement,
+            ]))];
+    }
+
+    /** A new full child request must still contain its previous assignments in source order. */
+    private static function retiredSubagentKeepsAssignments(string $prior, string $incoming): bool
+    {
+        $assignments = static function (string $json): array {
+            $context = json_decode($json, true, 128, JSON_THROW_ON_ERROR);
+            $messages = [];
+            foreach ($context['messages'] ?? [] as $message) {
+                if (($message['role'] ?? '') === 'user' && !ContextHistory::isOperationalUserMessage($message)) {
+                    unset($message['id']);
+                    $messages[] = $message;
+                }
+            }
+            return $messages;
+        };
+        $old = $assignments($prior);
+        $new = $assignments($incoming);
+        return count($new) > count($old)
+            && ContextHistory::canonical($old) === ContextHistory::canonical(array_slice($new, 0, count($old)));
     }
 
     /**

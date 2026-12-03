@@ -126,8 +126,8 @@ final class ResponseJob
         $itemId = 'msg_' . bin2hex(random_bytes(12));
         $created = time();
         $roundInfo = null;
-        // An inert import or legacy page replacement can fail before a usable submission.
-        // Plan the next explicit request before taking the writer lock or validating its archive.
+        // Plan an unsent replacement or a completed child's closed-page import before
+        // taking the writer lock or validating its full archive against the model budget.
         $replacementHistory = ToolBroker::prepareFailedRegularAdmission($spec, $responseId);
         $reservedId = Schema::transaction(function () use ($spec, $idempotencyKey, $responseId, $itemId,
             $created, $requestIdentity, $budget, $replacementHistory, &$roundInfo, &$settledNotice): string {
