@@ -5,7 +5,7 @@ declare(strict_types=1);
 return [
     'binary' => [
         'mode' => 'custom',
-        'components' => ['mailer'],
+        'components' => [],
         'keep_cli_tools' => false,
     ],
 ];
