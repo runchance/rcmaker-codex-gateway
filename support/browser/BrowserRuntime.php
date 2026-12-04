@@ -297,6 +297,15 @@ final class BrowserRuntime
             $this->lastUnixExitCheck = microtime(true);
             $state = $this->reconcileExitedUnixBrowser($state);
         }
+        $launch = $this->ownedProcess;
+        if ($this->pendingStartCommand !== null && $state['status'] === 'starting' && $launch !== null
+            && (int) ($state['browser_pid'] ?? 0) === (int) $launch['pid']
+            && (int) ($state['debug_port'] ?? 0) === (int) $launch['debug_port']
+            && !OwnedRuntime::alive($launch)) {
+            $failure = BrowserProcess::startupExitError($launch);
+            $this->failPendingStartup($failure->errorCode, $failure->getMessage());
+            $state = BrowserState::state();
+        }
         if ($this->recoverColdStartup($state)) $state = BrowserState::state();
         if ($state['status'] !== 'stopped' && !$this->cdp->ready() && !$this->connecting) {
             $this->tryConnect($state);
@@ -325,36 +334,7 @@ final class BrowserRuntime
             $this->lastChatGptInspection = microtime(true);
         }
         if ($this->pendingStartCommand !== null && microtime(true) >= $this->startDeadline) {
-            $id = $this->pendingStartCommand;
-            $this->pendingStartCommand = null;
-            $this->commandBusy = false;
-            BrowserState::finish($id, false, ['code' => 'BROWSER_START_TIMEOUT', 'message' => '浏览器启动后未能建立本机 CDP 连接。', 'detail' => $this->startupStage]);
-            $failedState = BrowserState::state();
-            try {
-                $pid = (int) ($failedState['browser_pid'] ?? 0);
-                $port = (int) ($failedState['debug_port'] ?? 0);
-                if ($pid > 0) {
-                    BrowserProcess::terminate(
-                        $this->ownedProcess,
-                        $pid,
-                        (string) Config::get('gateway', 'browser_profile_dir'),
-                        $port
-                    );
-                }
-            } catch (\Throwable $error) {
-                error_log('[browser] failed-start cleanup: ' . mb_substr($error->getMessage(), 0, 300));
-            }
-            $this->ownedProcess = null;
-            $this->cdp->close('BROWSER_START_TIMEOUT');
-            $this->taskCdp->close('BROWSER_START_TIMEOUT');
-            $this->taskDownloadsReady = false;
-            @unlink(self::screenshotPath());
-            $this->clearMonitorScreenshots();
-            BrowserState::write([
-                'status' => 'stopped', 'browser_pid' => null, 'debug_port' => null, 'network_revision' => null,
-                'active_target' => null, 'session_id' => null, 'url' => '', 'title' => '', 'tabs_json' => '[]',
-                'screenshot_sequence' => 0, 'screenshot_mime' => null, 'last_error' => 'BROWSER_START_TIMEOUT',
-            ]);
+            $this->failPendingStartup('BROWSER_START_TIMEOUT', '浏览器启动后未能建立本机 CDP 连接。');
         }
         if (!$this->commandBusy) {
             $command = $this->claimReadyCommand();
@@ -363,6 +343,40 @@ final class BrowserRuntime
                 $this->execute($command);
             }
         }
+    }
+
+    /** Finish an awaiting start and release only its owned browser, preserving the private profile for retry. */
+    private function failPendingStartup(string $code, string $message): void
+    {
+        $id = $this->pendingStartCommand;
+        if ($id === null) return;
+        BrowserState::finish($id, false, ['code' => $code, 'message' => $message, 'detail' => $this->startupStage]);
+        $this->pendingStartCommand = null;
+        $this->startupPlan = null;
+        $this->startupPageCreation = null;
+        $this->commandBusy = false;
+        $failedState = BrowserState::state();
+        try {
+            $pid = (int) ($failedState['browser_pid'] ?? 0);
+            $port = (int) ($failedState['debug_port'] ?? 0);
+            if ($pid > 0) {
+                BrowserProcess::terminate($this->ownedProcess, $pid,
+                    (string) Config::get('gateway', 'browser_profile_dir'), $port);
+            }
+        } catch (\Throwable $error) {
+            error_log('[browser] failed-start cleanup: ' . mb_substr($error->getMessage(), 0, 300));
+        }
+        $this->ownedProcess = null;
+        $this->cdp->close($code);
+        $this->taskCdp->close($code);
+        $this->taskDownloadsReady = false;
+        @unlink(self::screenshotPath());
+        $this->clearMonitorScreenshots();
+        BrowserState::write([
+            'status' => 'stopped', 'browser_pid' => null, 'debug_port' => null, 'network_revision' => null,
+            'active_target' => null, 'session_id' => null, 'url' => '', 'title' => '', 'tabs_json' => '[]',
+            'screenshot_sequence' => 0, 'screenshot_mime' => null, 'last_error' => $code,
+        ]);
     }
 
     /** Let other queued commands run while a deferred command waits for its prerequisite. */

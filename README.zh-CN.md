@@ -54,6 +54,8 @@ RCMAKER Codex Gateway 连接本机 Codex 与 ChatGPT 网页模型。你在 Codex
 
 官方桌面包使用控制台地址 `http://127.0.0.1:28910/`。自定义控制台端口时，可使用 CLI 包或按所需端口重新构建桌面包。
 
+Ubuntu 限制非特权用户命名空间时，内置 Chrome 可能需要系统沙箱组件。遇到 `BROWSER_LINUX_SANDBOX_UNAVAILABLE`，请安装官方 Google Chrome Stable 64 位 Debian 软件包，再重试打开登录页面。RCMAKER 仍使用自己的 Chrome 程序和登录资料，需要时借用 `/opt/google/chrome/chrome-sandbox`。[Google Chrome Linux 版](https://www.google.com/chrome/) · [Chromium 沙箱文档](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
+
 ### Windows CLI · x64
 
 在 PowerShell 执行：

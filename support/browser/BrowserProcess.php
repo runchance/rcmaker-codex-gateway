@@ -73,7 +73,7 @@ final class BrowserProcess
      * are shown by the Web workspace. ChatGPT/Cloudflare treats Chromium headless mode differently
      * from an ordinary desktop browser, so the product keeps the normal renderer path here.
      * @param array $revision Immutable network revision selected by the caller.
-     * @return array{process:resource,pid:int,kind:string,path:string,profile:string,debug_port:int}
+     * @return array{process:resource,control:resource,pid:int,guardian_pid:int,kind:string,path:string,profile:string,debug_port:int,stderr_log:string}
      * @throws GatewayError
      */
     public static function launch(string $preference, int $debugPort, array $revision, ?string $initialUrl = null): array
@@ -135,7 +135,26 @@ final class BrowserProcess
         $environment = self::privateEnvironment($home, $cache, $temp);
         $owned = \support\process\OwnedRuntime::launch($args, $environment,
             (string) Config::get('gateway', 'browser_runtime_dir'), 'chrome', $stderrTarget);
-        return $owned + ['kind' => $browser['kind'], 'profile' => $profile, 'debug_port' => $debugPort, 'mode' => 'controlled', 'provider' => 'bundled'];
+        return $owned + ['kind' => $browser['kind'], 'profile' => $profile, 'debug_port' => $debugPort,
+            'stderr_log' => $stderrTarget, 'mode' => 'controlled', 'provider' => 'bundled'];
+    }
+
+    /**
+     * Classify diagnostics only after the guardian for this launch has exited.
+     * @param array $launch Metadata from launch(), including its private stderr file.
+     * @return GatewayError A stable failure code and public message without raw Chrome output.
+     */
+    public static function startupExitError(array $launch): GatewayError
+    {
+        if (PHP_OS_FAMILY === 'Linux' && !empty($launch['stderr_log'])) {
+            $stderr = (string) @file_get_contents($launch['stderr_log'], false, null, 0, 16 * 1024);
+            if (str_contains($stderr, 'No usable sandbox!')
+                || str_contains($stderr, 'The SUID sandbox helper binary was found, but is not configured correctly.')) {
+                return new GatewayError('BROWSER_LINUX_SANDBOX_UNAVAILABLE',
+                    '内置 Chrome 找不到可用的 Linux 沙箱。请安装官方 Google Chrome Stable 提供的沙箱组件，然后重试。', 503);
+            }
+        }
+        return new GatewayError('BROWSER_PROCESS_EXITED', '内置 Chrome 在准备就绪前退出。请查看浏览器启动日志。', 503);
     }
 
     /**
@@ -206,6 +225,8 @@ final class BrowserProcess
             if (is_string($value) && $value !== '') $environment[$name] = $value;
         }
         if (PHP_OS_FAMILY === 'Linux') {
+            $sandbox = self::linuxSystemSandbox();
+            if ($sandbox !== null) $environment['CHROME_DEVEL_SANDBOX'] = $sandbox;
             $authority = getenv('XAUTHORITY');
             if (is_string($authority)) {
                 // An explicit empty value is also deployment intent, so do not replace it.
@@ -243,13 +264,63 @@ final class BrowserProcess
             $config = $home . DIRECTORY_SEPARATOR . '.config';
             $data = $home . DIRECTORY_SEPARATOR . '.local' . DIRECTORY_SEPARATOR . 'share';
             foreach ([$config, $data] as $directory) if (!is_dir($directory)) @mkdir($directory, 0700, true);
-            $environment['TMPDIR'] = $temp;
+            $environment['TMPDIR'] = PHP_OS_FAMILY === 'Linux' ? self::linuxTempPath($temp) : $temp;
             $environment['XDG_CONFIG_HOME'] = $config;
             $environment['XDG_CACHE_HOME'] = $cache;
             $environment['XDG_DATA_HOME'] = $data;
             $environment['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin';
         }
         return $environment;
+    }
+
+    /**
+     * Keep the files inside the installation while letting Chrome bind its singleton socket via a short path.
+     * @param string $temp Canonical, private browser temp directory.
+     * @return string Original path or an alias under a directory accessible only to the current user.
+     * @throws GatewayError If a trusted alias cannot be created or verified.
+     */
+    private static function linuxTempPath(string $temp): string
+    {
+        // Linux's Unix socket path holds 107 bytes before the terminator. Reserve room for Chrome's generated suffix.
+        if (strlen($temp) <= 55) return $temp;
+
+        $error = '无法创建安全的 Linux 浏览器临时路径。';
+        $base = @lstat('/tmp');
+        if ($base === false || $base['uid'] !== 0 || ($base['mode'] & 0171000) !== 0041000) {
+            throw new GatewayError('BROWSER_PRIVATE_STORAGE_UNAVAILABLE', $error, 503);
+        }
+        $uid = posix_geteuid();
+        $directory = '/tmp/rcm-' . $uid . '-' . substr(hash('sha256', $temp), 0, 16);
+        @mkdir($directory, 0700);
+        $stat = @lstat($directory);
+        if ($stat === false || $stat['uid'] !== $uid || ($stat['mode'] & 0170777) !== 0040700) {
+            throw new GatewayError('BROWSER_PRIVATE_STORAGE_UNAVAILABLE', $error, 503);
+        }
+        $alias = $directory . '/t';
+        if (@readlink($alias) !== $temp) @symlink($temp, $alias);
+        if (@readlink($alias) !== $temp) throw new GatewayError('BROWSER_PRIVATE_STORAGE_UNAVAILABLE', $error, 503);
+        return $alias;
+    }
+
+    /**
+     * Let private Chrome fall back to the official system package's sandbox when user namespaces are restricted.
+     * @return string|null The trusted, executable setuid helper at the package's fixed path, if installed.
+     */
+    private static function linuxSystemSandbox(): ?string
+    {
+        $helper = '/opt/google/chrome/chrome-sandbox';
+        clearstatcache(true, $helper);
+        if (realpath($helper) !== $helper || !is_file($helper) || !is_executable($helper)) return null;
+        $stat = @stat($helper);
+        if ($stat === false || $stat['uid'] !== 0 || ($stat['mode'] & 04001) !== 04001
+            || ($stat['mode'] & 0022) !== 0) return null;
+
+        for ($directory = dirname($helper); $directory !== '/'; $directory = dirname($directory)) {
+            $stat = @lstat($directory);
+            if ($stat === false || $stat['uid'] !== 0 || ($stat['mode'] & 0022) !== 0
+                || ($stat['mode'] & 0170000) !== 0040000) return null;
+        }
+        return $helper;
     }
     /** Preserve bounded terminal logging while forwarding installer observations to the owning worker. */
     private static function ensureBundled(array $revision, ?callable $progress = null): array
