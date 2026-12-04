@@ -18,7 +18,8 @@ test.php
 .user.ini
 php*
 .env
-composer.lock
+/config/build.conf
+/config/.rc-config-*.lock
 AGENTS.md
 CLAUDE.md
 GEMINI.md

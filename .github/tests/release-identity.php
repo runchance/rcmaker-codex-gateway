@@ -30,9 +30,11 @@ namespace {
     }
     copy($root . '/index.php', $fixture . '/index.php');
     file_put_contents($fixture . '/vendor/autoload.php', '<?php file_put_contents(__DIR__ . "/bootstrap-called", "yes"); throw new RuntimeException("Forbidden bootstrap");');
-    $identity = ['tag' => 'v2.7.3-beta.1', 'commit' => str_repeat('b', 40), 'php' => '8.5',
-        'encrypted' => true, 'platform' => 'windows', 'arch' => 'x86_64'];
+    $identity = ['tag' => 'v2.7.3-beta.1', 'commit' => str_repeat('b', 40), 'php' => '8.6',
+        'encrypted' => true, 'platform' => 'windows', 'arch' => 'x86_64', 'mode' => 'desktop'];
     file_put_contents($fixture . '/config/release.php', '<?php return ' . var_export($identity, true) . ';');
+    $desktop = ['app' => 'console', 'url' => 'http://127.0.0.1:28910/'];
+    file_put_contents($fixture . '/config/desktop_build.php', '<?php return ' . var_export($desktop, true) . ';');
     $checks = 0;
     function identityCheck(string $name, bool $passed): void
     {
@@ -59,6 +61,7 @@ namespace {
     $info = json_decode($output, true, 64, JSON_THROW_ON_ERROR);
     identityCheck('metadata-query-succeeds', $exit === 0 && $error === '');
     foreach ($identity as $key => $value) identityCheck('immutable-' . $key, ($info[$key] ?? null) === $value);
+    identityCheck('desktop-console-metadata', ($info['desktop'] ?? null) === $desktop);
     identityCheck('actual-runtime-evidence', ($info['runtime']['php'] ?? null) === PHP_VERSION
         && ($info['runtime']['sapi'] ?? null) === PHP_SAPI
         && ($info['runtime']['os'] ?? null) === PHP_OS_FAMILY);

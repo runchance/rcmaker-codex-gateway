@@ -314,10 +314,11 @@ function renderEnglish(model) {
         lines.push('', '**Prerelease:** validate this version in a test environment before production use.');
     }
     lines.push('', '### Downloads and upgrades', '',
-        'This release provides standalone executables and archives with bundled PHP 8.5 and encrypted application PHP source for these five targets:', '',
+        'This release provides CLI and desktop packages with bundled PHP 8.6 and encrypted application PHP source for these five targets:', '',
         '- Linux x86_64', '- Linux AArch64', '- macOS x86_64', '- macOS AArch64', '- Windows x86_64 (ZIP only)', '',
         `Download the file matching your operating system and CPU architecture from the [release assets](${releaseUrl}). Verify its integrity against SHA256SUMS; release-manifest.json records the release version and build information.`, '',
-        'On Windows, download and extract the ZIP; no standalone EXE is published.', '',
+        'Archives with `-desktop-` in the name open the gateway console in a native window. The macOS desktop archives contain a Finder application.', '',
+        'On Windows, download and extract the ZIP. No standalone EXE is published.', '',
         'Stop the running application and make a backup before upgrading. Replace the application files while preserving the external `data/` directory and `.env` configuration beside the executable, then restart. Persistent data is external to the executable and must survive the upgrade.', '',
         '### Change summary', '');
     const categories = CATEGORIES.filter(([key]) => categoryCounts[key] > 0);

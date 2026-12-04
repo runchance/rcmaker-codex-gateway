@@ -99,7 +99,7 @@ try {
         assert.match(result.files['release-notes.en.md'], /first applicable release/);
         for (const name of ['release-notes.md', 'release-notes.en.md']) {
             const text = result.files[name];
-            for (const expected of ['PHP 8.5', 'Linux x86_64', 'Linux AArch64', 'macOS x86_64', 'macOS AArch64', 'Windows x86_64 (ZIP only)', 'no standalone EXE is published', 'SHA256SUMS', 'release-manifest.json', '`data/`', '`.env`']) assert.ok(text.includes(expected));
+            for (const expected of ['PHP 8.6', 'Linux x86_64', 'Linux AArch64', 'macOS x86_64', 'macOS AArch64', 'Windows x86_64 (ZIP only)', 'No standalone EXE is published', '-desktop-', 'SHA256SUMS', 'release-manifest.json', '`data/`', '`.env`']) assert.ok(text.includes(expected));
             assert.ok(text.includes(`https://github.com/${repository}/releases/tag/v1.0.0`));
             assert.ok(text.includes(`https://github.com/${repository}/commits/${sha}`));
             assert.doesNotMatch(text, /\p{Script=Han}/u);

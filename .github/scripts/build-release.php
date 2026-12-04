@@ -2,26 +2,29 @@
 
 declare(strict_types=1);
 
+use RC\Cli\ArtifactRepository;
 use RC\Cli\BuildBinary;
+use RC\Cli\BuildComponents;
+use RC\Cli\DesktopIcon;
+use RC\Cli\EncryptionSources;
 use RC\Cli\Filesystem;
+use RC\Cli\MacAppSigner;
+use RC\Cli\MachOCodeSign;
+use RC\Cli\MacosDesktopBundle;
+use RC\Cli\MacosMicro;
 use RC\Cli\ProcessRunner;
 use RC\Helper\Validator;
 use app\gateway\model\WebTokenizer;
 
 /**
  * Noninteractive release adapter for the framework's native encrypted builder.
- * Run with PHP 8.5 and -d phar.readonly=0 after composer install --no-dev.
+ * Run with PHP >=8.5.12 and -d phar.readonly=0 after composer install --no-dev.
  * Required environment: RELEASE_TAG, RELEASE_COMMIT, TARGET_PLATFORM,
- * TARGET_ARCH, RELEASE_WORK_DIR and RELEASE_OUTPUT_DIR (absolute directories).
- * The framework classes are loaded without Start.php: a Composer application
- * bootstrap, including IS_SCRIPT mode, can initialize persistent application data.
+ * TARGET_ARCH, TARGET_MODE, RELEASE_WORK_DIR and RELEASE_OUTPUT_DIR.
+ * Load Composer without ROOT_PATH until there is a private source tree.
  */
 $releaseProjectRoot = dirname(__DIR__, 2);
-foreach (['Cli/Filesystem', 'Cli/ProcessRunner', 'Cli/ArtifactRepository', 'Cli/BuildBinary', 'Helper/Validator'] as $releaseClass) {
-    require_once $releaseProjectRoot . '/vendor/runchance/rcmaker-framework/src/' . $releaseClass . '.php';
-}
-// This stateless class defines the pinned resource identity without bootstrapping the application.
-require_once $releaseProjectRoot . '/apps/gateway/model/WebTokenizer.php';
+require_once $releaseProjectRoot . '/vendor/autoload.php';
 
 final class GatewayReleaseBuilder
 {
@@ -29,7 +32,8 @@ final class GatewayReleaseBuilder
     private const ROOT_RUNTIME_DIRECTORIES = ['apps', 'config', 'public', 'support', 'vendor', 'view'];
     private const ROOT_RUNTIME_FILES = ['index.php', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES'];
     private const COMPANION_FILES = ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', '.env.example'];
-    private const STUB = "#!/usr/bin/env php\n<?php\ndefine('IN_PHAR', true);\nPhar::mapPhar('rcmaker');\nrequire 'phar://rcmaker/index.php';\n__HALT_COMPILER();";
+    private const STUB_START = "#!/usr/bin/env php\n<?php\ndefine('IN_PHAR', true);\n";
+    private const PUBLIC_ENGINE = 'vendor/runchance/rcmaker-php/src/ThirdParty/zxf-captcha/src/Captcha.php';
 
     /**
      * Validate CI input with the framework Validator and release-specific contracts.
@@ -40,7 +44,7 @@ final class GatewayReleaseBuilder
     public static function configuration(array $environment): array
     {
         $rules = [];
-        foreach (['RELEASE_TAG', 'RELEASE_COMMIT', 'TARGET_PLATFORM', 'TARGET_ARCH', 'RELEASE_WORK_DIR', 'RELEASE_OUTPUT_DIR'] as $name) {
+        foreach (['RELEASE_TAG', 'RELEASE_COMMIT', 'TARGET_PLATFORM', 'TARGET_ARCH', 'TARGET_MODE', 'RELEASE_WORK_DIR', 'RELEASE_OUTPUT_DIR'] as $name) {
             $rules[$name] = ['rule' => 'string', 'len' => [1, 4096], 'name' => $name];
         }
         $values = (new Validator())->input($environment, $rules, static function ($field): never {
@@ -61,6 +65,9 @@ final class GatewayReleaseBuilder
             'windows/x86_64', 'linux/x86_64', 'linux/aarch64', 'macos/x86_64', 'macos/aarch64',
         ], true)) {
             throw new RuntimeException('Unsupported release platform/architecture.');
+        }
+        if (!in_array($values['TARGET_MODE'], ['cli', 'desktop'], true)) {
+            throw new RuntimeException('TARGET_MODE must be cli or desktop.');
         }
         foreach (['RELEASE_WORK_DIR', 'RELEASE_OUTPUT_DIR'] as $name) {
             if (!Filesystem::isAbsolute($values[$name]) || preg_match('/[\x00-\x1f]/', $values[$name])) {
@@ -119,7 +126,11 @@ final class GatewayReleaseBuilder
     {
         Filesystem::mkdir($target);
         Filesystem::copyTree($source, $target, static function (string $path, SplFileInfo $entry): bool {
-            if (self::excluded($path)) {
+            // These manifests are read before the native builder filters the PHAR.
+            $relative = ltrim($path, '/');
+            $buildMetadata = $relative === 'composer.json'
+                || preg_match('~\Avendor/runchance/rcmaker-php/src/ThirdParty/[^/]+/composer\.json\z~D', $relative);
+            if (!$buildMetadata && self::excluded($path)) {
                 return true;
             }
             if ($entry->isLink()) {
@@ -157,10 +168,11 @@ final class GatewayReleaseBuilder
      * @param string $binary Built binary path.
      * @param string $platform Exact windows, linux or macos target.
      * @param string $arch Exact x86_64 or aarch64 target.
+     * @param string $mode Release mode, including the PE GUI subsystem check for desktops.
      * @return string Validated format name (PE, ELF or Mach-O).
      * @throws RuntimeException If magic, architecture, bitness or file type mismatches.
      */
-    public static function inspectBinary(string $binary, string $platform, string $arch): string
+    public static function inspectBinary(string $binary, string $platform, string $arch, string $mode = 'cli'): string
     {
         $stream = fopen($binary, 'rb');
         if ($stream === false) {
@@ -173,14 +185,25 @@ final class GatewayReleaseBuilder
             }
             if ($platform === 'windows' && substr($header, 0, 2) === 'MZ') {
                 $offset = unpack('V', substr($header, 60, 4))[1];
-                if ($offset < 64 || $offset > filesize($binary) - 26 || fseek($stream, $offset) !== 0) {
+                $headerBytes = $mode === 'desktop' ? 94 : 26;
+                if ($offset < 64 || $offset > filesize($binary) - $headerBytes || fseek($stream, $offset) !== 0) {
                     throw new RuntimeException('Invalid PE header offset.');
                 }
-                $pe = fread($stream, 26);
-                if ($pe !== false && strlen($pe) === 26 && substr($pe, 0, 4) === "PE\0\0"
+                $pe = fread($stream, $headerBytes);
+                if ($pe !== false && strlen($pe) === $headerBytes && substr($pe, 0, 4) === "PE\0\0"
                     && unpack('v', substr($pe, 4, 2))[1] === 0x8664
-                    && unpack('v', substr($pe, 24, 2))[1] === 0x20b && $arch === 'x86_64') {
+                    && unpack('v', substr($pe, 24, 2))[1] === 0x20b && $arch === 'x86_64'
+                    && ($mode === 'cli' || unpack('v', substr($pe, 92, 2))[1] === 2)) {
                     return 'PE';
+                }
+            }
+            if ($platform === 'macos' && substr($header, 0, 4) === "\xca\xfe\xba\xbe") {
+                $layout = MachOCodeSign::inspect($binary);
+                $cpus = array_column($layout['architectures'], 'cpu');
+                sort($cpus);
+                if ($cpus === [7, $arch === 'x86_64' ? 0x01000007 : 0x0100000c]) {
+                    MachOCodeSign::verify($binary);
+                    return 'Mach-O';
                 }
             }
             if ($platform === 'linux' && substr($header, 0, 4) === "\x7fELF"
@@ -210,56 +233,43 @@ final class GatewayReleaseBuilder
      * @param string $binary Built binary path.
      * @param string $payloadPath New .phar path inside the private work directory.
      * @param string $sourceRoot Filtered pre-encryption source, for exact entry matching.
+     * @param array<string, string> $generated Digests of framework-generated desktop resources.
      * @return array{files:int, php_files:int, signature:string} Verified payload facts.
      * @throws RuntimeException If signature, exclusions, contents or encryption fail.
      */
-    public static function inspectPayload(string $binary, string $payloadPath, string $sourceRoot): array
+    public static function inspectPayload(string $binary, string $payloadPath, string $sourceRoot, array $generated = []): array
     {
         $input = fopen($binary, 'rb');
         if ($input === false) {
             throw new RuntimeException('Cannot open binary payload.');
         }
-        $offsets = [];
-        $carry = '';
-        $position = 0;
-        while (!feof($input)) {
-            $chunk = fread($input, 1048576);
-            if ($chunk === false) {
-                fclose($input);
-                throw new RuntimeException('Cannot scan binary payload.');
-            }
-            $buffer = $carry . $chunk;
-            $search = 0;
-            while (($found = strpos($buffer, self::STUB, $search)) !== false) {
-                $offsets[] = $position - strlen($carry) + $found;
-                $search = $found + strlen(self::STUB);
-            }
-            $position += strlen($chunk);
-            $carry = substr($buffer, -(strlen(self::STUB) - 1));
-        }
-        if (count($offsets) !== 1 || fseek($input, $offsets[0]) !== 0) {
-            fclose($input);
-            throw new RuntimeException('Expected exactly one framework PHAR stub.');
-        }
-        $output = fopen($payloadPath, 'xb');
-        if ($output === false) {
-            fclose($input);
-            throw new RuntimeException('Cannot create private payload inspection file.');
-        }
         try {
-            if (stream_copy_to_stream($input, $output) === false) {
-                throw new RuntimeException('Cannot extract private payload inspection file.');
+            [$offset, $length] = self::payloadRange($binary, $input);
+            if (fseek($input, $offset) !== 0 || fread($input, strlen(self::STUB_START)) !== self::STUB_START
+                || fseek($input, $offset) !== 0) {
+                throw new RuntimeException('The binary does not contain the framework PHAR stub.');
+            }
+            $output = fopen($payloadPath, 'xb');
+            if ($output === false) {
+                throw new RuntimeException('Cannot create private payload inspection file.');
+            }
+            try {
+                if (stream_copy_to_stream($input, $output, $length) !== $length) {
+                    throw new RuntimeException('Cannot extract private payload inspection file.');
+                }
+            } finally {
+                fclose($output);
             }
         } finally {
             fclose($input);
-            fclose($output);
         }
         $phar = new Phar($payloadPath);
         $signature = $phar->getSignature();
         if (!is_array($signature) || $signature['hash_type'] !== 'SHA-256') {
             throw new RuntimeException('Release PHAR must have a verified SHA-256 signature.');
         }
-        $expected = self::sourceFiles($sourceRoot);
+        $expected = self::sourceFiles($sourceRoot) + $generated;
+        $publicEngine = isset($expected[self::PUBLIC_ENGINE]) && EncryptionSources::capture($sourceRoot . '/' . self::PUBLIC_ENGINE) !== [];
         $actual = [];
         $phpFiles = 0;
         foreach (new RecursiveIteratorIterator($phar) as $entry) {
@@ -267,19 +277,17 @@ final class GatewayReleaseBuilder
                 continue;
             }
             $name = substr(str_replace('\\', '/', $entry->getPathname()), strlen('phar://' . str_replace('\\', '/', $payloadPath) . '/'));
-            if (self::excluded($name) || !isset($expected[$name])) {
+            if (!isset($expected[$name])) {
                 throw new RuntimeException('Forbidden or unexpected release payload entry: ' . $name);
             }
             $contents = $entry->getContent();
-            if (strtolower(pathinfo($name, PATHINFO_EXTENSION)) === 'php') {
+            $unchanged = hash_equals($expected[$name], hash('sha256', $contents));
+            if (strtolower(pathinfo($name, PATHINFO_EXTENSION)) === 'php' && !($publicEngine && $name === self::PUBLIC_ENGINE)) {
                 ++$phpFiles;
-                // The native tool emits RCMB1 protected files. Ciphertext can contain
-                // a random PHP opening-tag byte sequence, so scan its actual header.
-                if (!str_starts_with($contents, "RCMB1\0\0\0")
-                    || hash_equals($expected[$name], hash('sha256', $contents))) {
+                if (!str_starts_with($contents, "RCMB1\0\0\0") || $unchanged) {
                     throw new RuntimeException('PHP entry was not protected: ' . $name);
                 }
-            } elseif (!hash_equals($expected[$name], hash('sha256', $contents))) {
+            } elseif (!$unchanged) {
                 throw new RuntimeException('Runtime resource changed during protection: ' . $name);
             }
             $actual[$name] = true;
@@ -291,17 +299,82 @@ final class GatewayReleaseBuilder
     }
 
     /**
+     * Locate the PHAR in either an appended SFX or a signed macOS Micro container.
+     * @param string $binary Native executable path.
+     * @param resource $input Open binary stream positioned at the beginning.
+     * @return array{int, int} Offset and exact PHAR length.
+     * @throws RuntimeException If framing or bounds are invalid.
+     */
+    private static function payloadRange(string $binary, $input): array
+    {
+        $bytes = filesize($binary);
+        if (fread($input, 4) === "\xca\xfe\xba\xbe") {
+            // The native Micro appends its Mach-O signature after the PHAR.
+            $readMetadata = new ReflectionMethod(MacosMicro::class, 'readMetadata');
+            $bounds = $readMetadata->invoke(null, $binary, MachOCodeSign::inspect($binary));
+            if ($bounds === null || $bounds['start'] < 0 || $bounds['limit'] <= $bounds['start'] || $bounds['limit'] > $bytes) {
+                throw new RuntimeException('Invalid signed macOS Micro payload range.');
+            }
+            return [$bounds['start'], $bounds['limit'] - $bounds['start']];
+        }
+        rewind($input);
+        $offsets = [];
+        $carry = '';
+        $position = 0;
+        while (!feof($input)) {
+            $chunk = fread($input, 1048576);
+            if ($chunk === false) {
+                throw new RuntimeException('Cannot scan binary payload.');
+            }
+            $buffer = $carry . $chunk;
+            $search = 0;
+            while (($found = strpos($buffer, self::STUB_START, $search)) !== false) {
+                $offsets[] = $position - strlen($carry) + $found;
+                $search = $found + strlen(self::STUB_START);
+            }
+            $position += strlen($chunk);
+            $carry = substr($buffer, -(strlen(self::STUB_START) - 1));
+        }
+        if (count($offsets) !== 1) {
+            throw new RuntimeException('Expected exactly one framework PHAR stub.');
+        }
+        return [$offsets[0], $bytes - $offsets[0]];
+    }
+
+    /**
      * Archive a binary under the stable product entry plus present legal/example files.
      * @param string $binary Validated encrypted binary to archive.
      * @param string $sourceRoot Original checkout supplying public companion files.
      * @param string $archive New .zip (Windows) or .tar.gz (Unix) file path.
      * @param string $platform Exact target platform.
-     * @return array<string> Exact flat archive entry names.
+     * @param string $mode CLI or desktop.
+     * @param ?string $bundle Signed application bundle for macOS desktop builds.
+     * @return array<string> Exact archive entry names.
      * @throws RuntimeException If archive creation or companion copying fails.
      */
-    public static function archive(string $binary, string $sourceRoot, string $archive, string $platform): array
+    public static function archive(string $binary, string $sourceRoot, string $archive, string $platform, string $mode = 'cli', ?string $bundle = null): array
     {
-        $files = [self::PRODUCT . ($platform === 'windows' ? '.exe' : '') => $binary];
+        $product = self::PRODUCT . ($mode === 'desktop' ? '-desktop' : '');
+        $files = [$product . ($platform === 'windows' ? '.exe' : '') => $binary];
+        $executable = array_key_first($files);
+        if ($mode === 'desktop' && $platform === 'macos') {
+            if ($bundle === null || !is_dir($bundle)) {
+                throw new RuntimeException('The macOS desktop build did not produce an application bundle.');
+            }
+            $files = [];
+            $executable = MacosDesktopBundle::NAME . '/Contents/MacOS/rcmaker-desktop';
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($bundle, FilesystemIterator::SKIP_DOTS)) as $entry) {
+                if ($entry->isLink() || !$entry->isFile()) {
+                    throw new RuntimeException('Unexpected macOS app bundle entry: ' . $entry->getFilename());
+                }
+                $relative = str_replace('\\', '/', substr($entry->getPathname(), strlen($bundle) + 1));
+                $files[MacosDesktopBundle::NAME . '/' . $relative] = $entry->getPathname();
+            }
+            ksort($files);
+            if (!isset($files[$executable]) || realpath($files[$executable]) !== realpath($binary)) {
+                throw new RuntimeException('The macOS archive must contain the verified bundle executable.');
+            }
+        }
         foreach (self::COMPANION_FILES as $name) {
             if (is_file($sourceRoot . '/' . $name) && !is_link($sourceRoot . '/' . $name)) {
                 $files[$name] = $sourceRoot . '/' . $name;
@@ -331,7 +404,7 @@ final class GatewayReleaseBuilder
             $tar = new PharData($tarPath);
             foreach ($files as $name => $path) {
                 $tar->addFile($path, $name);
-                $tar[$name]->chmod(str_starts_with($name, self::PRODUCT) ? 0755 : 0644);
+                $tar[$name]->chmod($name === $executable ? 0755 : 0644);
             }
             $tar->compress(Phar::GZ);
             unset($tar);
@@ -349,8 +422,8 @@ final class GatewayReleaseBuilder
      */
     public static function run(string $root, array $environment): array
     {
-        if (PHP_MAJOR_VERSION !== 8 || PHP_MINOR_VERSION !== 5 || filter_var(ini_get('phar.readonly'), FILTER_VALIDATE_BOOL)) {
-            throw new RuntimeException('Use PHP 8.5 with -d phar.readonly=0 for release builds.');
+        if (PHP_VERSION_ID < 80512 || filter_var(ini_get('phar.readonly'), FILTER_VALIDATE_BOOL)) {
+            throw new RuntimeException('Use PHP 8.5.12 or later with -d phar.readonly=0 for release builds.');
         }
         $config = self::configuration($environment);
         $root = realpath($root) ?: throw new RuntimeException('Checkout root does not exist.');
@@ -386,40 +459,76 @@ final class GatewayReleaseBuilder
         try {
             $staged = $sandbox . '/source';
             self::stage($root, $staged);
+            $mode = $config['TARGET_MODE'];
+            $platform = $config['TARGET_PLATFORM'];
+            $arch = $config['TARGET_ARCH'];
+            $version = ArtifactRepository::DEFAULT_PHP_VERSION;
             $metadata = [
-                'tag' => $config['RELEASE_TAG'], 'commit' => $config['RELEASE_COMMIT'], 'php' => '8.5',
-                'encrypted' => true, 'platform' => $config['TARGET_PLATFORM'], 'arch' => $config['TARGET_ARCH'],
+                'tag' => $config['RELEASE_TAG'], 'commit' => $config['RELEASE_COMMIT'], 'php' => $version,
+                'encrypted' => true, 'platform' => $platform, 'arch' => $arch, 'mode' => $mode,
             ];
             self::write($staged . '/config/release.php', "<?php\n\ndeclare(strict_types=1);\n\n// Immutable metadata injected only into the isolated release source.\nreturn " . var_export($metadata, true) . ";\n");
-            $built = BuildBinary::execute($staged, [
-                'with-php' => '8.5', 'platform' => $config['TARGET_PLATFORM'], 'arch' => $config['TARGET_ARCH'],
+            define('IS_SCRIPT', true);
+            define('ROOT_PATH', $staged);
+            require_once \Composer\InstalledVersions::getInstallPath('runchance/rcmaker-php') . '/src/Runtime.php';
+            $options = [
+                'with-php' => $version, 'platform' => $platform, 'arch' => $arch, 'mode' => $mode,
                 'encrypt' => true, 'exclude-files' => '.env,.data,data,ssl',
-            ], static fn(string $line) => print($line . PHP_EOL));
-            if (($built['php'] ?? null) !== '8.5' || ($built['encrypted'] ?? null) !== true
-                || ($built['platform'] ?? null) !== $config['TARGET_PLATFORM'] || ($built['arch'] ?? null) !== $config['TARGET_ARCH']) {
+            ];
+            if ($mode === 'desktop') {
+                $options['desktop-app'] = 'console';
+            }
+            $built = BuildBinary::execute($staged, $options, static fn(string $line) => print($line . PHP_EOL));
+            foreach (['php', 'encrypted', 'platform', 'arch', 'mode'] as $key) {
+                if (($built[$key] ?? null) !== $metadata[$key]) {
+                    throw new RuntimeException('Native builder returned inconsistent release metadata: ' . $key);
+                }
+            }
+            if ($mode === 'desktop' && ($built['desktop_app'] ?? null) !== 'console') {
                 throw new RuntimeException('Native builder returned inconsistent release metadata.');
             }
-            $format = self::inspectBinary($built['path'], $config['TARGET_PLATFORM'], $config['TARGET_ARCH']);
-            $payload = self::inspectPayload($built['path'], $sandbox . '/inspection.phar', $staged);
-            $stem = self::PRODUCT . '-' . $config['RELEASE_TAG'] . '-' . $config['TARGET_PLATFORM'] . '-' . $config['TARGET_ARCH'];
-            $binaryName = $stem . ($config['TARGET_PLATFORM'] === 'windows' ? '.exe' : '');
-            $archiveName = $stem . ($config['TARGET_PLATFORM'] === 'windows' ? '.zip' : '.tar.gz');
+            $binary = $built['path'];
+            $bundle = $built['macos_app_path'] ?? null;
+            if ($mode === 'desktop' && $platform === 'macos') {
+                if ($bundle === null || ($built['macos_ad_hoc_signed'] ?? false) !== true) {
+                    throw new RuntimeException('Native builder did not return a signed macOS application.');
+                }
+                MacAppSigner::verify($bundle);
+                $binary = $bundle . '/Contents/MacOS/rcmaker-desktop';
+            }
+            $format = self::inspectBinary($binary, $platform, $arch, $mode);
+            $generated = [];
+            if ($mode === 'desktop') {
+                $generated['config/desktop_build.php'] = '';
+                if ($platform !== 'windows') {
+                    $icon = DesktopIcon::resolve(\RC\Config::get('desktop', 'icon') ?? '', $staged);
+                    $name = $platform === 'macos' ? 'config/desktop_icon.icns' : 'config/desktop_icon.png';
+                    $generated[$name] = hash('sha256', $platform === 'macos' ? DesktopIcon::toIcns($icon) : DesktopIcon::toPng($icon));
+                }
+            }
+            // Use the native component preparation rules for the expected runtime inventory.
+            BuildComponents::prepare($staged, BuildComponents::plan($staged));
+            $payload = self::inspectPayload($binary, $sandbox . '/inspection.phar', $staged, $generated);
+            $stem = self::PRODUCT . '-' . $config['RELEASE_TAG'] . '-' . $platform
+                . ($mode === 'desktop' ? '-desktop' : '') . '-' . $arch;
+            $binaryName = $stem . ($platform === 'windows' ? '.exe' : '');
+            $archiveName = $stem . ($platform === 'windows' ? '.zip' : '.tar.gz');
             $archivePath = $sandbox . '/' . $archiveName;
-            $entries = self::archive($built['path'], $root, $archivePath, $config['TARGET_PLATFORM']);
+            $entries = self::archive($binary, $root, $archivePath, $platform, $mode, $bundle);
             $manifest = $metadata + [
                 'host_php' => PHP_VERSION, 'format' => $format, 'payload' => $payload, 'archive_entries' => $entries,
-                'binary' => ['name' => $binaryName, 'sha256' => hash_file('sha256', $built['path']), 'bytes' => filesize($built['path'])],
+                'binary' => ['name' => $binaryName, 'sha256' => hash_file('sha256', $binary), 'bytes' => filesize($binary)],
                 'archive' => ['name' => $archiveName, 'sha256' => hash_file('sha256', $archivePath), 'bytes' => filesize($archivePath)],
             ];
             $manifestName = $stem . '.manifest.json';
             $manifestPath = $sandbox . '/' . $manifestName;
             self::write($manifestPath, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n");
-            foreach ([$binaryName => $built['path'], $archiveName => $archivePath, $manifestName => $manifestPath] as $name => $path) {
+            foreach ([$binaryName => $binary, $archiveName => $archivePath, $manifestName => $manifestPath] as $name => $path) {
                 $destination = $output . '/' . $name;
                 self::publishFile($path, $destination);
                 $published[] = $destination;
             }
-            if ($config['TARGET_PLATFORM'] !== 'windows') {
+            if ($platform !== 'windows') {
                 chmod($output . '/' . $binaryName, 0755);
             }
             return $manifest;
@@ -440,13 +549,14 @@ final class GatewayReleaseBuilder
     /** Collect distributable source-file digests for exact PHAR inventory checks. */
     private static function sourceFiles(string $root): array
     {
+        $plan = BuildComponents::plan($root);
         $files = [];
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS)) as $entry) {
             if (!$entry->isFile()) {
                 continue;
             }
             $name = str_replace('\\', '/', substr($entry->getPathname(), strlen($root) + 1));
-            if (!self::excluded($name)) {
+            if (!self::excluded($name) && !BuildComponents::excludes($plan, $name)) {
                 $files[$name] = hash_file('sha256', $entry->getPathname());
             }
         }

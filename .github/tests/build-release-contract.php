@@ -88,7 +88,8 @@ function releaseFixturePayload(string $root, string $source, ?callable $mutate =
 try {
     $environment = [
         'RELEASE_TAG' => 'v1.2.3', 'RELEASE_COMMIT' => str_repeat('a', 40), 'TARGET_PLATFORM' => 'windows',
-        'TARGET_ARCH' => 'x86_64', 'RELEASE_WORK_DIR' => $releaseFixture . '/work', 'RELEASE_OUTPUT_DIR' => $releaseFixture . '/out',
+        'TARGET_ARCH' => 'x86_64', 'TARGET_MODE' => 'cli', 'RELEASE_WORK_DIR' => $releaseFixture . '/work',
+        'RELEASE_OUTPUT_DIR' => $releaseFixture . '/out',
     ];
     releaseCheck('required-environment-accepted', GatewayReleaseBuilder::configuration($environment) === $environment);
     foreach (['v1.2.3-beta.1', 'v1.2.3-beta.1+build.4', 'v0.0.0+001'] as $tag) {
@@ -98,6 +99,7 @@ try {
         releaseRejects('reject-tag-' . $tag, static fn() => GatewayReleaseBuilder::configuration(['RELEASE_TAG' => $tag] + $environment));
     }
     releaseRejects('reject-windows-arm', static fn() => GatewayReleaseBuilder::configuration(['TARGET_ARCH' => 'aarch64'] + $environment));
+    releaseRejects('reject-unknown-mode', static fn() => GatewayReleaseBuilder::configuration(['TARGET_MODE' => 'gui'] + $environment));
     releaseRejects('reject-short-commit', static fn() => GatewayReleaseBuilder::configuration(['RELEASE_COMMIT' => 'abc'] + $environment));
     releaseRejects('reject-relative-work', static fn() => GatewayReleaseBuilder::configuration(['RELEASE_WORK_DIR' => './build'] + $environment));
     releaseRejects('reject-missing-output', static fn() => GatewayReleaseBuilder::configuration(array_diff_key($environment, ['RELEASE_OUTPUT_DIR' => true])));

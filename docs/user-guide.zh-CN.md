@@ -126,7 +126,7 @@ curl -fsSL https://raw.githubusercontent.com/runchance/rcmaker-codex-gateway/mas
 
 ### 3.1 准备 PHP 环境
 
-准备 Git、Composer 和 PHP 8.1–8.5 的 CLI 环境。项目发行构建使用 PHP 8.5，扩展配置包括 `curl`、`openssl`、`zip`、`mbstring`、`pdo_sqlite`、`sqlite3`、`sockets`、`sodium`，见[构建配置](../.github/workflows/release.yml)。Unix 常驻进程所需扩展也应按运行框架要求启用。
+准备 Git、Composer 和 PHP 8.5.12 或更高版本的 CLI 环境。启用 `curl`、`openssl`、`zip`、`mbstring`、`pdo_sqlite`、`sqlite3`、`sockets`、`sodium`，以及框架在 Unix 上运行常驻进程所需的扩展。[发行包](../.github/workflows/release.yml)内置 PHP 8.6。
 
 可先参照 [RCMAKER 环境准备](https://rcmaker.runchance.com/doc/#/md/quick-start?id=_1-%E5%87%86%E5%A4%87%E7%8E%AF%E5%A2%83)，再在准备运行网关的终端检查：
 

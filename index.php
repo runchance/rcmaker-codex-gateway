@@ -10,13 +10,18 @@ if (in_array($argv[1] ?? '', ['--version', '--build-info'], true)) {
         echo 'RCMAKER AI Gateway ', $release['tag'], PHP_EOL;
     } else {
         $extensions = [];
-        foreach (['curl', 'openssl', 'pdo_sqlite', 'sqlite3', 'mbstring', 'sockets', 'zip', 'phar', 'sodium', 'pcntl', 'posix'] as $extension) {
+        foreach (['curl', 'openssl', 'pdo_sqlite', 'sqlite3', 'mbstring', 'sockets', 'zip', 'phar', 'sodium', 'pcntl', 'posix', 'rcdesktop', 'rcmakerbeast'] as $extension) {
             $extensions[$extension] = extension_loaded($extension);
         }
-        echo json_encode(['name' => 'RCMAKER AI Gateway'] + $release + [
+        $info = ['name' => 'RCMAKER AI Gateway'] + $release + [
             'runtime' => ['php' => PHP_VERSION, 'sapi' => PHP_SAPI, 'os' => PHP_OS_FAMILY,
                 'arch' => php_uname('m'), 'memory_limit' => ini_get('memory_limit'), 'extensions' => $extensions],
-        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), PHP_EOL;
+        ];
+        if (($release['mode'] ?? null) === 'desktop') {
+            $desktop = require ROOT_PATH . '/config/desktop_build.php';
+            $info['desktop'] = ['app' => $desktop['app'], 'url' => $desktop['url']];
+        }
+        echo json_encode($info, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), PHP_EOL;
     }
     exit;
 }

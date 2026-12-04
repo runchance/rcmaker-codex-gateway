@@ -16,6 +16,10 @@ const TARGETS = Object.freeze([
     { platform: 'macos', arch: 'aarch64', format: 'Mach-O' },
     { platform: 'windows', arch: 'x86_64', format: 'PE' },
 ]);
+const RELEASE_TARGETS = TARGETS.flatMap(target => ['cli', 'desktop'].map(mode => ({ ...target, mode })));
+const RELEASE_PHP = '8.6';
+const SCHEMA_VERSION = 3;
+const MAC_APP = 'rcmaker-desktop.app/Contents';
 const NOTE_NAMES = ['release-notes.en.md'];
 const LEGACY_CHINESE_NOTE = 'release-notes.zh-CN.md';
 const SUMMARY_NAME = 'release-manifest.json';
@@ -95,13 +99,21 @@ function configuration(env, { remoteOnly = false } = {}) {
 
 /** Produce exact public names; manifest file names themselves are CI-only inputs. */
 function targetNames(tag, target) {
-    const stem = `${PRODUCT}-${tag}-${target.platform}-${target.arch}`;
+    const desktop = target.mode === 'desktop' ? '-desktop' : '';
+    const stem = `${PRODUCT}-${tag}-${target.platform}${desktop}-${target.arch}`;
     return { manifest: `${stem}.manifest.json`, binary: stem + (target.platform === 'windows' ? '.exe' : ''), archive: stem + (target.platform === 'windows' ? '.zip' : '.tar.gz') };
 }
 
-/** Windows executables travel inside ZIPs in schema 2; schema 1 keeps old public proofs. */
-function publicKinds(target, schemaVersion = 2) {
-    return target.platform === 'windows' && schemaVersion === 2 ? ['archive'] : ['binary', 'archive'];
+/** Select the public archive and any standalone executable exposed by the manifest schema. */
+function publicKinds(target, schemaVersion = SCHEMA_VERSION) {
+    return target.mode === 'desktop' || (target.platform === 'windows' && schemaVersion >= 2)
+        ? ['archive'] : ['binary', 'archive'];
+}
+
+/** Locate the exact executable entry in the archive for this delivery mode. */
+function archiveExecutable(target) {
+    if (target.mode === 'desktop' && target.platform === 'macos') return MAC_APP + '/MacOS/rcmaker-desktop';
+    return PRODUCT + (target.mode === 'desktop' ? '-desktop' : '') + (target.platform === 'windows' ? '.exe' : '');
 }
 
 /** Read a small regular JSON file; symlinks cannot escape an artifact directory. */
@@ -154,17 +166,28 @@ async function inspectBinary(file, target) {
                 && header[4] === 2 && header[5] === 1 && [2, 3].includes(header.readUInt16LE(16))
                 && header.readUInt16LE(18) === (target.arch === 'x86_64' ? 62 : 183);
         } else if (target.platform === 'macos') {
-            valid = header.subarray(0, 4).equals(Buffer.from([0xcf, 0xfa, 0xed, 0xfe]))
-                && header.readUInt32LE(4) === (target.arch === 'x86_64' ? 0x01000007 : 0x0100000c)
-                && header.readUInt32LE(12) === 2;
+            const cpu = target.arch === 'x86_64' ? 0x01000007 : 0x0100000c;
+            let machHeader = header;
+            if (header.readUInt32BE(0) === 0xcafebabe && header.readUInt32BE(4) === 2 && header.readUInt32BE(8) === 7
+                && header.readUInt32BE(28) === cpu) {
+                const offset = header.readUInt32BE(36);
+                const length = header.readUInt32BE(40);
+                if (offset >= 48 && length >= 32 && offset + length <= (await handle.stat()).size) {
+                    machHeader = await zipBytes(handle, offset, 32);
+                }
+            }
+            valid = machHeader.readUInt32LE(0) === 0xfeedfacf && machHeader.readUInt32LE(4) === cpu
+                && machHeader.readUInt32LE(12) === 2;
         } else {
             const offset = header.readUInt32LE(60);
             const size = (await handle.stat()).size;
-            if (header.subarray(0, 2).toString() === 'MZ' && offset >= 64 && offset <= size - 26) {
-                const pe = Buffer.alloc(26);
-                valid = (await handle.read(pe, 0, 26, offset)).bytesRead === 26
+            const length = target.mode === 'desktop' ? 94 : 26;
+            if (header.subarray(0, 2).toString() === 'MZ' && offset >= 64 && offset <= size - length) {
+                const pe = Buffer.alloc(length);
+                valid = (await handle.read(pe, 0, length, offset)).bytesRead === length
                     && pe.subarray(0, 4).equals(Buffer.from('PE\0\0')) && pe.readUInt16LE(4) === 0x8664
-                    && pe.readUInt16LE(24) === 0x20b && target.arch === 'x86_64';
+                    && pe.readUInt16LE(24) === 0x20b && target.arch === 'x86_64'
+                    && (target.mode !== 'desktop' || pe.readUInt16LE(92) === 2);
             }
         }
         requireThat(valid, `Binary format or CPU mismatch: ${target.platform}/${target.arch}.`);
@@ -183,7 +206,7 @@ async function zipBytes(handle, position, length) {
  * directory so data descriptors also work. ZIP64 is unnecessary below the release
  * asset's 2 GiB limit. Reject duplicate/extra entries and encrypted ZIP members.
  */
-async function windowsZipEntry(file, manifest) {
+async function windowsZipEntry(file, manifest, target) {
     const handle = await fsp.open(file, 'r');
     try {
         const size = (await handle.stat()).size;
@@ -216,7 +239,7 @@ async function windowsZipEntry(file, manifest) {
                 && (flags & ~0x080e) === 0 && [0, 8].includes(method)
                 && directory.readUInt16LE(cursor + 34) === 0, 'Unexpected, duplicate or encrypted Windows ZIP entry.');
             names.add(name);
-            if (name === PRODUCT + '.exe') {
+            if (name === archiveExecutable(target)) {
                 const compressed = directory.readUInt32LE(cursor + 20);
                 const bytes = directory.readUInt32LE(cursor + 24);
                 const offset = directory.readUInt32LE(cursor + 42);
@@ -240,7 +263,7 @@ async function windowsZipEntry(file, manifest) {
 
 /** Stream the ZIP-contained EXE to private staging; verify its hash, bytes and PE/CPU without executing it. */
 async function inspectWindowsArchive(file, manifest, outputDir, target) {
-    const entry = await windowsZipEntry(file, manifest);
+    const entry = await windowsZipEntry(file, manifest, target);
     const staging = await fsp.mkdtemp(path.join(outputDir, '.verify-windows-'));
     try {
         const binaryFile = path.join(staging, 'payload.bin');
@@ -261,21 +284,29 @@ async function inspectWindowsArchive(file, manifest, outputDir, target) {
 }
 
 /** Validate the builder's per-target identity and protected-payload assertions. */
-function validateTarget(manifest, config, target) {
+function validateTarget(manifest, config, target, schemaVersion = SCHEMA_VERSION) {
     const names = targetNames(config.tag, target);
+    const php = schemaVersion >= 3 ? RELEASE_PHP : '8.5';
     requireThat(manifest && manifest.tag === config.tag && manifest.commit === config.commit
-        && manifest.php === '8.5' && manifest.encrypted === true
+        && manifest.php === php && manifest.encrypted === true
+        && (schemaVersion < 3 || manifest.mode === target.mode)
         && manifest.platform === target.platform && manifest.arch === target.arch && manifest.format === target.format,
-    `Invalid target metadata: ${target.platform}/${target.arch}.`);
-    requireThat(typeof manifest.host_php === 'string' && /^8\.5\./.test(manifest.host_php)
+    `Invalid target metadata: ${target.platform}/${target.arch}/${target.mode || 'cli'}.`);
+    const host = typeof manifest.host_php === 'string' && /^(\d+)\.(\d+)\.(\d+)/.exec(manifest.host_php);
+    const supportedHost = host && (schemaVersion < 3 ? host[1] === '8' && host[2] === '5'
+        : Number(host[1]) * 10000 + Number(host[2]) * 100 + Number(host[3]) >= 80512);
+    requireThat(supportedHost
         && manifest.payload && Number.isSafeInteger(manifest.payload.files) && manifest.payload.files > 0
         && Number.isSafeInteger(manifest.payload.php_files) && manifest.payload.php_files > 0
-        && manifest.payload.php_files <= manifest.payload.files && manifest.payload.signature === 'SHA-256', 'Missing protected PHP 8.5 payload evidence.');
-    const binaryEntry = PRODUCT + (target.platform === 'windows' ? '.exe' : '');
-    const allowedEntries = [binaryEntry, 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', '.env.example'];
+        && manifest.payload.php_files <= manifest.payload.files && manifest.payload.signature === 'SHA-256', 'Missing protected PHP payload evidence.');
+    const requiredEntries = [archiveExecutable(target), 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES'];
+    if (target.mode === 'desktop' && target.platform === 'macos') {
+        requiredEntries.push(MAC_APP + '/Info.plist', MAC_APP + '/Resources/rcmaker.icns', MAC_APP + '/_CodeSignature/CodeResources');
+    }
+    const allowedEntries = [...requiredEntries, '.env.example'];
     requireThat(Array.isArray(manifest.archive_entries) && new Set(manifest.archive_entries).size === manifest.archive_entries.length
-        && [binaryEntry, 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES'].every(name => manifest.archive_entries.includes(name))
-        && manifest.archive_entries.every(name => allowedEntries.includes(name)), 'Invalid flat archive entry inventory.');
+        && requiredEntries.every(name => manifest.archive_entries.includes(name))
+        && manifest.archive_entries.every(name => allowedEntries.includes(name)), 'Invalid archive entry inventory.');
     for (const kind of ['binary', 'archive']) {
         const record = manifest[kind];
         requireThat(record && record.name === names[kind] && SHA256.test(record.sha256)
@@ -295,12 +326,12 @@ function checksumText(records) {
 
 /** Include the ZIP-contained Windows EXE hash so existing one-click installers still verify extracted bytes. */
 function checksumRecords(summary, records) {
-    return summary.schema_version === 2
+    return summary.schema_version >= 2
         ? [...records, ...summary.targets.filter(target => target.platform === 'windows').map(target => target.binary)]
         : records;
 }
 
-/** Validate all five builds before any remote mutation; write the two combined proofs. */
+/** Validate every CLI and desktop build before any remote mutation and write the combined proofs. */
 async function localRelease(config) {
     const notes = await inventory(config.notesDir);
     requireThat(notes.has('release-metadata.json'), 'Missing release-metadata.json.');
@@ -310,18 +341,19 @@ async function localRelease(config) {
     const files = await inventory(config.outputDir);
     const records = [];
     const targets = [];
-    const expectedManifests = new Set(TARGETS.map(target => targetNames(config.tag, target).manifest));
+    const expectedManifests = new Set(RELEASE_TARGETS.map(target => targetNames(config.tag, target).manifest));
     requireThat([...files.keys()].filter(name => name.endsWith('.manifest.json')).every(name => expectedManifests.has(name)), 'Unexpected target manifest.');
-    for (const target of TARGETS) {
+    for (const target of RELEASE_TARGETS) {
         const names = targetNames(config.tag, target);
         requireThat(files.has(names.manifest), `Missing target manifest: ${names.manifest}.`);
         const manifest = await jsonFile(files.get(names.manifest));
         validateTarget(manifest, config, target);
-        for (const kind of publicKinds(target)) {
+        const publicAssets = publicKinds(target);
+        for (const kind of target.platform === 'windows' ? ['archive'] : ['binary', 'archive']) {
             requireThat(files.has(names[kind]), `Missing ${kind}: ${names[kind]}.`);
             const record = await fileRecord(files.get(names[kind]));
             requireThat(record.sha256 === manifest[kind].sha256 && record.bytes === manifest[kind].bytes, `Hash or bytes mismatch: ${record.name}.`);
-            records.push(record);
+            if (publicAssets.includes(kind)) records.push(record);
         }
         if (target.platform === 'windows') await inspectWindowsArchive(files.get(names.archive), manifest, config.outputDir, target);
         else await inspectBinary(files.get(names.binary), target);
@@ -332,8 +364,8 @@ async function localRelease(config) {
         records.push(await fileRecord(notes.get(name)));
     }
     const summary = {
-        schema_version: 2, tag: config.tag, commit: config.commit, previous_tag: metadata.previous_tag,
-        prerelease: config.prerelease, php: '8.5', encrypted: true, targets,
+        schema_version: SCHEMA_VERSION, tag: config.tag, commit: config.commit, previous_tag: metadata.previous_tag,
+        prerelease: config.prerelease, php: RELEASE_PHP, encrypted: true, targets,
         assets: records.map(publicRecord).sort((left, right) => left.name.localeCompare(right.name, 'en')),
     };
     await fsp.writeFile(path.join(config.outputDir, SUMMARY_NAME), JSON.stringify(summary, null, 2) + '\n');
@@ -541,19 +573,23 @@ class GitHub {
         requireThat(summaries.length === 1 && checksums.length === 1, 'Published release lacks its immutable release proofs.');
         const proof = await this.download(summaries[0]);
         const summary = JSON.parse(proof.data.toString('utf8'));
-        requireThat([1, 2].includes(summary.schema_version) && summary.tag === this.config.tag && summary.commit === this.config.commit
-            && summary.prerelease === this.config.prerelease && summary.php === '8.5' && summary.encrypted === true
-            && Array.isArray(summary.targets) && summary.targets.length === TARGETS.length, 'Published release manifest identity is inconsistent.');
-        for (const target of TARGETS) {
-            const matches = summary.targets.filter(value => value.platform === target.platform && value.arch === target.arch);
+        const schema = summary.schema_version;
+        const expectedTargets = schema === SCHEMA_VERSION ? RELEASE_TARGETS : TARGETS;
+        const php = schema === SCHEMA_VERSION ? RELEASE_PHP : '8.5';
+        requireThat([1, 2, SCHEMA_VERSION].includes(schema) && summary.tag === this.config.tag && summary.commit === this.config.commit
+            && summary.prerelease === this.config.prerelease && summary.php === php && summary.encrypted === true
+            && Array.isArray(summary.targets) && summary.targets.length === expectedTargets.length, 'Published release manifest identity is inconsistent.');
+        for (const target of expectedTargets) {
+            const matches = summary.targets.filter(value => value.platform === target.platform && value.arch === target.arch
+                && (schema < 3 || value.mode === target.mode));
             requireThat(matches.length === 1, 'Published release target inventory is incomplete.');
-            validateTarget(matches[0], this.config, target);
+            validateTarget(matches[0], this.config, target, schema);
         }
         // Old public releases keep their original bilingual proofs on reruns. New
         // releases only upload English notes; never rewrite immutable old assets.
-        const legacyNotes = Array.isArray(summary.assets) && summary.assets.some(record => record.name === LEGACY_CHINESE_NOTE)
+        const legacyNotes = schema < 3 && Array.isArray(summary.assets) && summary.assets.some(record => record.name === LEGACY_CHINESE_NOTE)
             ? [LEGACY_CHINESE_NOTE] : [];
-        const expected = new Set([...TARGETS.flatMap(target => {
+        const expected = new Set([...expectedTargets.flatMap(target => {
             const names = targetNames(this.config.tag, target);
             return publicKinds(target, summary.schema_version).map(kind => names[kind]);
         }), ...NOTE_NAMES, ...legacyNotes]);
@@ -646,7 +682,7 @@ class GitHub {
 }
 
 /**
- * Publish one complete five-target release. Options inject an offline fetch/delay/logger.
+ * Publish one complete CLI and desktop release. Options inject an offline fetch/delay/logger.
  * Throws on incomplete input or remote proof failure; every failed upload stays a draft.
  * Returns {status, tag, releaseId}; a public rerun only verifies existing immutable bytes.
  */
@@ -716,7 +752,8 @@ async function run({ env = process.env, fetch: fetchImpl = globalThis.fetch, sle
     return { status: 'published', tag: config.tag, releaseId: release.id };
 }
 
-module.exports = { run, configuration, GitHub, targetNames, TARGETS, NOTE_NAMES, checksumText };
+module.exports = { run, configuration, GitHub, targetNames, archiveExecutable, TARGETS, RELEASE_TARGETS,
+    RELEASE_PHP, NOTE_NAMES, checksumText };
 
 if (require.main === module) {
     run().catch(error => { console.error(`Release publication failed: ${error.message}`); process.exitCode = 1; });

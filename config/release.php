@@ -5,8 +5,9 @@ declare(strict_types=1);
 return [
     'tag' => 'dev',
     'commit' => null,
-    'php' => '8.5',
+    'php' => '8.6',
     'encrypted' => false,
+    'mode' => 'cli',
     'platform' => null,
     'arch' => null,
 ];

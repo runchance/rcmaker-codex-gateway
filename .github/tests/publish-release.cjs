@@ -7,11 +7,12 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { deflateRawSync } = require('node:zlib');
 const { execFileSync } = require('node:child_process');
-const { run, configuration, TARGETS, targetNames, checksumText } = require('../scripts/publish-release.cjs');
+const { run, configuration, TARGETS, RELEASE_TARGETS, archiveExecutable, targetNames, checksumText } = require('../scripts/publish-release.cjs');
 
 const TAG = 'v1.2.3';
 const COMMIT = 'a'.repeat(40);
 const ROOT = 'https://api.github.com/repos/example/gateway';
+const RELEASE_ASSET_COUNT = 17;
 
 /** Return a deterministic SHA-256 proof for a fixture byte buffer. */
 function hash(data) { return createHash('sha256').update(data).digest('hex'); }
@@ -24,17 +25,27 @@ function binary(target, salt = 'first') {
         data.writeUInt16LE(2, 16);
         data.writeUInt16LE(target.arch === 'x86_64' ? 62 : 183, 18);
     } else if (target.platform === 'macos') {
-        Buffer.from([0xcf, 0xfa, 0xed, 0xfe]).copy(data);
-        data.writeUInt32LE(target.arch === 'x86_64' ? 0x01000007 : 0x0100000c, 4);
-        data.writeUInt32LE(2, 12);
+        const cpu = target.arch === 'x86_64' ? 0x01000007 : 0x0100000c;
+        data.writeUInt32BE(0xcafebabe);
+        data.writeUInt32BE(2, 4);
+        data.writeUInt32BE(7, 8);
+        data.writeUInt32BE(64, 16);
+        data.writeUInt32BE(64, 20);
+        data.writeUInt32BE(cpu, 28);
+        data.writeUInt32BE(128, 36);
+        data.writeUInt32BE(128, 40);
+        data.writeUInt32LE(0xfeedfacf, 128);
+        data.writeUInt32LE(cpu, 132);
+        data.writeUInt32LE(2, 140);
     } else {
         data.write('MZ');
         data.writeUInt32LE(64, 60);
         data.write('PE\0\0', 64);
         data.writeUInt16LE(0x8664, 68);
         data.writeUInt16LE(0x20b, 88);
+        data.writeUInt16LE(target.mode === 'desktop' ? 2 : 3, 156);
     }
-    data.write(salt, 128);
+    data.write(salt, 200);
     return data;
 }
 
@@ -96,7 +107,7 @@ function windowsZip(data, { stored = false, descriptor = false, binaryName = 'rc
     return Buffer.concat([...locals, directory, end]);
 }
 
-/** Create all five signed-manifest fixtures, optionally nesting CI artifact folders. */
+/** Create both release modes for each target, optionally nesting CI artifact folders. */
 async function fixture(t, { tag = TAG, salt = 'first', nested = true, prerelease = tag.includes('-'), zipOptions = {} } = {}) {
     const fixtureBase = path.resolve(__dirname, '../../data/generated/release-publish-tests');
     await fsp.mkdir(fixtureBase, { recursive: true });
@@ -112,17 +123,24 @@ async function fixture(t, { tag = TAG, salt = 'first', nested = true, prerelease
     await fsp.mkdir(outputDir);
     await fsp.mkdir(notesDir);
     const locations = new Map();
-    for (const target of TARGETS) {
-        const directory = nested ? path.join(outputDir, `${target.platform}-${target.arch}`) : outputDir;
+    for (const target of RELEASE_TARGETS) {
+        const directory = nested ? path.join(outputDir, `${target.platform}-${target.arch}-${target.mode}`) : outputDir;
         await fsp.mkdir(directory, { recursive: true });
         const names = targetNames(tag, target);
         const data = binary(target, salt);
-        const archive = target.platform === 'windows' ? windowsZip(data, zipOptions)
-            : Buffer.from(`Archive fixture ${tag} ${target.platform} ${target.arch} ${salt}`);
+        const executable = archiveExecutable(target);
+        const entries = [executable, 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', '.env.example'];
+        if (target.platform === 'macos' && target.mode === 'desktop') {
+            for (const name of ['Info.plist', 'Resources/rcmaker.icns', '_CodeSignature/CodeResources']) {
+                entries.push('rcmaker-desktop.app/Contents/' + name);
+            }
+        }
+        const archive = target.platform === 'windows' ? windowsZip(data, { binaryName: executable, ...zipOptions })
+            : Buffer.from(`Archive fixture ${tag} ${target.platform} ${target.arch} ${target.mode} ${salt}`);
         const manifest = {
-            tag, commit: COMMIT, php: '8.5', encrypted: true, platform: target.platform, arch: target.arch,
-            host_php: '8.5.1', format: target.format, payload: { files: 10, php_files: 8, signature: 'SHA-256' },
-            archive_entries: ['rcmaker-codex-gateway' + (target.platform === 'windows' ? '.exe' : ''), 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', '.env.example'],
+            tag, commit: COMMIT, php: '8.6', encrypted: true, platform: target.platform, arch: target.arch, mode: target.mode,
+            host_php: '8.5.12', format: target.format, payload: { files: 10, php_files: 8, signature: 'SHA-256' },
+            archive_entries: entries,
             binary: { name: names.binary, bytes: data.length, sha256: hash(data) },
             archive: { name: names.archive, bytes: archive.length, sha256: hash(archive) },
         };
@@ -290,7 +308,7 @@ class GitHubFixture {
         }
         if (endpoint === '/releases/1' && method === 'GET') return this.response(this.release);
         if (endpoint === '/releases/1' && method === 'PATCH') {
-            assert.equal(this.assets.length, 12, 'Publishing requires all twelve English-only assets');
+            assert.equal(this.assets.length, RELEASE_ASSET_COUNT, 'Publishing requires the CLI and desktop assets');
             const body = JSON.parse(options.body);
             assert.equal(body.draft, false);
             if (this.rejectExplicitTarget && Object.hasOwn(body, 'target_commitish')) {
@@ -325,12 +343,16 @@ test('existing schema-1 English and bilingual releases remain verifiable without
     const local = await fixture(t);
     const server = new GitHubFixture();
     await execute(local, server);
+    server.assets = server.assets.filter(asset => !asset.name.includes('-desktop-'));
     const windows = TARGETS.find(target => target.platform === 'windows');
     const raw = server.addAsset(targetNames(TAG, windows).binary, await fsp.readFile(local.locations.get(targetNames(TAG, windows).binary)));
     const manifestAsset = server.assets.find(asset => asset.name === 'release-manifest.json');
     const checksumAsset = server.assets.find(asset => asset.name === 'SHA256SUMS');
     const manifest = JSON.parse(server.bytes.get(manifestAsset.id));
     manifest.schema_version = 1;
+    manifest.php = '8.5';
+    manifest.targets = manifest.targets.filter(target => target.mode === 'cli').map(({ mode, ...target }) => ({ ...target, php: '8.5' }));
+    manifest.assets = manifest.assets.filter(asset => !asset.name.includes('-desktop-'));
     manifest.assets.push({ name: raw.name, bytes: raw.size, sha256: raw.digest.slice(7) });
     for (const bilingual of [false, true]) {
         if (bilingual) {
@@ -358,7 +380,7 @@ test('new publication ignores leftover Chinese files and rejects Chinese in Engl
     await fsp.writeFile(path.join(local.notesDir, 'release-notes.zh-CN.md'), '# 旧文件\n');
     const server = new GitHubFixture();
     await execute(local, server);
-    assert.equal(server.assets.length, 12);
+    assert.equal(server.assets.length, RELEASE_ASSET_COUNT);
     assert.ok(server.assets.every(asset => !asset.name.includes('zh-CN')));
     await fsp.writeFile(path.join(local.notesDir, 'release-notes.en.md'), '# 中文\n');
     const unused = new GitHubFixture();
@@ -374,25 +396,27 @@ test('workflow preserves releases and artifacts, excludes standalone EXEs after 
     assert.doesNotMatch(workflow, /bilingual|Chinese \/ English/);
 });
 
-test('five complete targets publish twelve English-only assets from a draft with SHA proofs', async t => {
+test('ten complete builds publish CLI and desktop assets from a draft with SHA proofs', async t => {
     const local = await fixture(t);
     const server = new GitHubFixture({ annotated: true });
     const { result } = await execute(local, server);
     assert.equal(result.status, 'published');
-    assert.equal(server.assets.length, 12);
+    assert.equal(server.assets.length, RELEASE_ASSET_COUNT);
     assert.equal(server.mutations('POST').filter(call => call.url.startsWith(ROOT)).length, 1);
     assert.equal(server.mutations('PATCH').length, 1);
     assert.equal(server.release.make_latest, 'legacy');
     assert.equal(server.release.draft, false);
     const summaryAsset = server.assets.find(asset => asset.name === 'release-manifest.json');
     const summary = JSON.parse(server.bytes.get(summaryAsset.id));
-    assert.equal(summary.targets.length, 5);
-    assert.equal(summary.assets.length, 10);
-    assert.equal(summary.schema_version, 2);
+    assert.equal(summary.targets.length, 10);
+    assert.equal(summary.assets.length, RELEASE_ASSET_COUNT - 2);
+    assert.equal(summary.schema_version, 3);
     assert.ok(!server.assets.some(asset => asset.name.endsWith('.exe')));
-    assert.ok(summary.targets.every(target => target.php === '8.5' && target.encrypted));
+    assert.ok(summary.targets.every(target => target.php === '8.6' && target.encrypted));
+    assert.deepEqual(server.assets.filter(asset => asset.name.includes('-desktop-')).map(asset => asset.name).sort(),
+        RELEASE_TARGETS.filter(target => target.mode === 'desktop').map(target => targetNames(TAG, target).archive).sort());
     const checksumAsset = server.assets.find(asset => asset.name === 'SHA256SUMS');
-    assert.equal(server.bytes.get(checksumAsset.id).toString().trim().split('\n').length, 12);
+    assert.equal(server.bytes.get(checksumAsset.id).toString().trim().split('\n').length, RELEASE_ASSET_COUNT + 1);
     assert.ok(server.release.body.includes('# Changes'));
     assert.doesNotMatch(server.release.body, /\p{Script=Han}/u);
     assert.ok(!server.assets.some(asset => asset.name.includes('zh-CN')));
@@ -437,7 +461,7 @@ test('the real framework-generated Windows ZIP passes publication without a sepa
     await fsp.unlink(local.locations.get(names.binary));
     const server = new GitHubFixture();
     await execute(local, server);
-    assert.equal(server.assets.length, 12);
+    assert.equal(server.assets.length, RELEASE_ASSET_COUNT);
     assert.ok(server.assets.every(asset => !asset.name.endsWith('.exe')));
 });
 
@@ -499,9 +523,9 @@ test('draft retry keeps correct assets and replaces stale/partial and unexpected
     assert.equal(server.mutations('POST').filter(call => call.url.startsWith(ROOT)).length, 0);
 });
 
-test('missing fifth manifest fails before any network mutation', async t => {
+test('missing desktop manifest fails before any network mutation', async t => {
     const local = await fixture(t);
-    await fsp.unlink(local.locations.get(targetNames(TAG, TARGETS[4]).manifest));
+    await fsp.unlink(local.locations.get(targetNames(TAG, RELEASE_TARGETS.find(target => target.mode === 'desktop')).manifest));
     const server = new GitHubFixture();
     await assert.rejects(execute(local, server), /Missing target manifest/);
     assert.equal(server.calls.length, 0);
@@ -537,7 +561,7 @@ test('upload failure never publishes a partial draft', async t => {
     await assert.rejects(execute(local, server), /Upload failed without a complete asset/);
     assert.equal(server.release.draft, true);
     assert.equal(server.mutations('PATCH').length, 0);
-    assert.ok(server.assets.length < 12);
+    assert.ok(server.assets.length < RELEASE_ASSET_COUNT);
     server.failUpload = null;
     await execute(local, server);
     assert.equal(server.release.draft, false);
@@ -555,7 +579,7 @@ test('transient upload failures retry fresh streams after reconciliation and pre
     assert.equal(server.release.draft, false);
     assert.equal(server.assets.find(asset => asset.name === keptName).id, kept.id);
     assert.equal(server.mutations('DELETE').length, 0);
-    assert.equal(server.mutations('POST').filter(call => call.url.startsWith('https://uploads.github.com')).length, 14);
+    assert.equal(server.mutations('POST').filter(call => call.url.startsWith('https://uploads.github.com')).length, RELEASE_ASSET_COUNT + 2);
     assert.ok(delays.includes(5000) && delays.includes(10000) && delays.includes(25000));
 });
 
@@ -566,8 +590,8 @@ test('502 empty starter is reconciled then replaced only in the same unpublished
     await execute(local, server);
     assert.equal(server.release.draft, false);
     assert.equal(server.mutations('DELETE').length, 1);
-    assert.equal(server.assets.length, 12);
-    assert.equal(new Set(server.assets.map(asset => asset.name)).size, 12);
+    assert.equal(server.assets.length, RELEASE_ASSET_COUNT);
+    assert.equal(new Set(server.assets.map(asset => asset.name)).size, RELEASE_ASSET_COUNT);
 });
 
 test('delayed successful upload after a lost response is reused without another POST', async t => {
@@ -581,7 +605,7 @@ test('delayed successful upload after a lost response is reused without another 
         }
     };
     await execute(local, server);
-    assert.equal(server.mutations('POST').filter(call => call.url.startsWith('https://uploads.github.com')).length, 12);
+    assert.equal(server.mutations('POST').filter(call => call.url.startsWith('https://uploads.github.com')).length, RELEASE_ASSET_COUNT);
     assert.equal(server.mutations('DELETE').length, 0);
 });
 
@@ -680,7 +704,7 @@ test('published rerun verifies old random-encryption proofs without overwriting 
     const { result } = await execute(second, server);
     assert.equal(result.status, 'already-published');
     assert.ok(server.calls.slice(before).every(call => call.method === 'GET'));
-    assert.equal(server.assets.length, 12);
+    assert.equal(server.assets.length, RELEASE_ASSET_COUNT);
 });
 
 test('published incomplete release is preserved and reported without any mutation', async t => {
@@ -725,7 +749,7 @@ test('tag moved after upload leaves the complete release as a draft', async t =>
     const server = new GitHubFixture();
     server.tagMovesBeforePublish = true;
     await assert.rejects(execute(local, server), /Remote tag commit differs/);
-    assert.equal(server.assets.length, 12);
+    assert.equal(server.assets.length, RELEASE_ASSET_COUNT);
     assert.equal(server.release.draft, true);
     assert.equal(server.mutations('PATCH').length, 0);
 });
@@ -756,7 +780,7 @@ test('ambiguous create, upload and publication responses are reconciled without 
     server.ambiguousPublish = true;
     await execute(local, server);
     assert.equal(server.mutations('POST').filter(call => call.url.startsWith(ROOT)).length, 1);
-    assert.equal(server.mutations('POST').filter(call => call.url.startsWith('https://uploads.github.com')).length, 12);
+    assert.equal(server.mutations('POST').filter(call => call.url.startsWith('https://uploads.github.com')).length, RELEASE_ASSET_COUNT);
     assert.equal(server.mutations('PATCH').length, 1);
     assert.equal(server.release.draft, false);
 });

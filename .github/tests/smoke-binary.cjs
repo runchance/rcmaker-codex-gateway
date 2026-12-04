@@ -13,20 +13,21 @@ const commit = 'a'.repeat(40);
 let checks = 0;
 
 /** Reproduce native metadata without starting a process or an application. */
-function scenario(platform, arch, mutate = () => {}, version = `RCMAKER AI Gateway ${tag}`) {
-  const stem = `rcmaker-codex-gateway-${tag}-${platform}-${arch}`;
+function scenario(platform, arch, mutate = () => {}, version = `RCMAKER AI Gateway ${tag}`, mode = 'cli') {
+  const stem = `rcmaker-codex-gateway-${tag}-${platform}${mode === 'desktop' ? '-desktop' : ''}-${arch}`;
   const binary = stem + (platform === 'windows' ? '.exe' : '');
   fs.writeFileSync(path.join(fixture, `${stem}.manifest.json`), JSON.stringify({
-    tag, commit, platform, arch, php: '8.5', encrypted: true, binary: { name: binary },
+    tag, commit, platform, arch, mode, php: '8.6', encrypted: true, binary: { name: binary },
   }));
-  const info = { tag, commit, platform, arch, php: '8.5', encrypted: true,
-    runtime: { php: '8.5.9', sapi: 'micro', os: { windows: 'Windows', linux: 'Linux', macos: 'Darwin' }[platform],
+  const info = { tag, commit, platform, arch, mode, php: '8.6', encrypted: true,
+    runtime: { php: '8.6.0', sapi: 'micro', os: { windows: 'Windows', linux: 'Linux', macos: 'Darwin' }[platform],
       arch: arch === 'x86_64' ? 'AMD64' : 'arm64', memory_limit: '-1',
       extensions: Object.fromEntries(['curl', 'openssl', 'pdo_sqlite', 'sqlite3', 'mbstring', 'sockets',
-        'zip', 'phar', 'sodium', 'pcntl', 'posix'].map(key => [key, key === 'pcntl' || key === 'posix' ? platform !== 'windows' : true])) } };
+        'zip', 'phar', 'sodium', 'rcmakerbeast', 'rcdesktop', 'pcntl', 'posix'].map(key => [key, key === 'pcntl' || key === 'posix' ? platform !== 'windows' : true])) } };
+  if (mode === 'desktop') info.desktop = { app: 'console', url: 'http://127.0.0.1:28910/' };
   mutate(info);
   const calls = [];
-  const result = smokeBinary({ outputDir: fixture, tag, commit, platform, arch,
+  const result = smokeBinary({ outputDir: fixture, tag, commit, platform, arch, mode,
     execute(filename, args, options) {
       assert.equal(filename, path.resolve(fixture, binary));
       assert.equal(options.windowsHide, true);
@@ -56,10 +57,14 @@ for (const mutate of [
   assert.throws(() => scenario('linux', 'x86_64', mutate));
   checks++;
 }
-for (const extension of ['curl', 'openssl', 'pdo_sqlite', 'sqlite3', 'mbstring', 'sockets', 'zip', 'phar', 'sodium', 'pcntl', 'posix']) {
+for (const extension of ['curl', 'openssl', 'pdo_sqlite', 'sqlite3', 'mbstring', 'sockets', 'zip', 'phar', 'sodium', 'rcmakerbeast', 'pcntl', 'posix']) {
   assert.throws(() => scenario('linux', 'x86_64', info => { info.runtime.extensions[extension] = false; }));
   checks++;
 }
+assert.equal(scenario('windows', 'x86_64', undefined, undefined, 'desktop').passed, true);
+assert.throws(() => scenario('linux', 'aarch64', info => { info.runtime.extensions.rcdesktop = false; }, undefined, 'desktop'), /rcdesktop/);
+assert.throws(() => scenario('linux', 'x86_64', info => { info.desktop.app = 'index'; }, undefined, 'desktop'), /loopback console/);
+checks += 3;
 assert.throws(() => scenario('windows', 'x86_64', () => {}, 'RCMAKER AI Gateway dev'));
 checks++;
 console.log(`PASS ${checks} native metadata smoke checks`);

@@ -42,7 +42,19 @@ Choose **one** installation method below. Packaged releases include PHP; source 
 
 **Recommended for using the gateway without setting up PHP.** The installer downloads the latest stable [Release](https://github.com/runchance/rcmaker-codex-gateway/releases/latest), selects your platform and verifies SHA-256 checksums.
 
-### Windows · x64
+### Desktop packages
+
+Download the archive with `-desktop-` in its name from [Releases](https://github.com/runchance/rcmaker-codex-gateway/releases/latest) and extract it into a writable folder. Each desktop package includes PHP 8.6 and opens the existing gateway console in a native window.
+
+| System | Package and launch |
+| --- | --- |
+| Windows x86_64 | Extract `-windows-desktop-x86_64.zip` and open `rcmaker-codex-gateway-desktop.exe`. Requires [WebView2 Runtime](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution). |
+| Linux x86_64 / AArch64 | Extract the matching `-linux-desktop-*.tar.gz` and run `./rcmaker-codex-gateway-desktop` in a graphical session with GTK 3 and WebKitGTK 4.1. |
+| macOS Intel / Apple Silicon | Extract the matching `-macos-desktop-*.tar.gz` and open `rcmaker-desktop.app` in Finder. The bundle has the framework's ad-hoc signature. |
+
+The desktop window uses the bundled console address `http://127.0.0.1:28910/`. Use the CLI package or build your own desktop package if you need a different console port.
+
+### CLI on Windows · x64
 
 Run in PowerShell:
 
@@ -52,7 +64,7 @@ irm https://raw.githubusercontent.com/runchance/rcmaker-codex-gateway/master/.gi
 
 Open the installation folder printed by the script and double-click **`rcmaker-codex-gateway.exe`**.
 
-### Linux / macOS · x64 and ARM64
+### CLI on Linux / macOS · x64 and ARM64
 
 Run in Bash:
 
@@ -74,7 +86,7 @@ Prefer a manual download? Get the archive for your system from Releases, extract
 
 ## Run from source
 
-**For contributors and users who maintain their own PHP environment.** Prepare PHP 8.1–8.5 and Composer; the [source installation guide](docs/user-guide.en.md#source-install) covers extensions and environment checks.
+**For contributors and users who maintain their own PHP environment.** Install PHP 8.5.12 or later and Composer. The [source installation guide](docs/user-guide.en.md#source-install) lists the required extensions.
 
 ```bash
 git clone https://github.com/runchance/rcmaker-codex-gateway.git
@@ -84,6 +96,12 @@ php index.php start
 ```
 
 Deployment overrides are optional; see [`.env.example`](.env.example). Source and binary installations use the same setup flow below.
+
+### Upgrade to the new framework
+
+The gateway has moved from `runchance/rcmaker-framework` 3.x to the unified `runchance/rcmaker-php` v1.2.2. For a source installation, update the checkout and run `composer install` against its committed lock file. Packaged releases ship with PHP 8.6 and use the existing external configuration and database.
+
+To upgrade a packaged installation, stop the previous instance and back up `data/` and `.env`. Keep them beside the new executable or, on macOS, beside `rcmaker-desktop.app`. The [release guide](.github/RELEASING.md) covers tags and build verification.
 
 <a id="quick-start"></a>
 

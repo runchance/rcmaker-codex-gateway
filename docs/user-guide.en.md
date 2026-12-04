@@ -126,7 +126,7 @@ Keep the process running, open the **[local console](http://127.0.0.1:28910/)** 
 
 ### 3.1 Prepare PHP
 
-Install Git, Composer and PHP 8.1–8.5 for CLI use. The release build uses PHP 8.5 with `curl`, `openssl`, `zip`, `mbstring`, `pdo_sqlite`, `sqlite3`, `sockets` and `sodium`; see the [build configuration](../.github/workflows/release.yml). Enable the runtime framework's required Unix process extensions as well.
+Install Git, Composer and PHP 8.5.12 or later for CLI use. Enable `curl`, `openssl`, `zip`, `mbstring`, `pdo_sqlite`, `sqlite3`, `sockets`, and `sodium`, plus the framework's required Unix process extensions. The [packaged builds](../.github/workflows/release.yml) bundle PHP 8.6.
 
 The [RCMAKER environment guide](https://rcmaker.runchance.com/doc/#/md/quick-start?id=_1-%E5%87%86%E5%A4%87%E7%8E%AF%E5%A2%83) covers environment preparation. Check the terminal you will use to run the gateway:
 

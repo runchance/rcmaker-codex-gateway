@@ -42,7 +42,19 @@ RCMAKER Codex Gateway 连接本机 Codex 与 ChatGPT 网页模型。你在 Codex
 
 **适合直接使用，无需自行配置 PHP。** 安装脚本从 [Releases 最新正式版](https://github.com/runchance/rcmaker-codex-gateway/releases/latest) 下载对应平台的发行包，并校验 SHA-256。
 
-### Windows · x64
+### 桌面版
+
+从 [Releases](https://github.com/runchance/rcmaker-codex-gateway/releases/latest) 下载文件名含 `-desktop-` 的压缩包，并解压到可写目录。桌面包内置 PHP 8.6，使用原生窗口打开现有网关控制台。
+
+| 系统 | 下载与启动 |
+| --- | --- |
+| Windows x86_64 | 解压 `-windows-desktop-x86_64.zip`，双击 `rcmaker-codex-gateway-desktop.exe`。需要 [WebView2 Runtime](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)。 |
+| Linux x86_64 / AArch64 | 解压对应的 `-linux-desktop-*.tar.gz`，在装有 GTK 3 和 WebKitGTK 4.1 的图形会话中运行 `./rcmaker-codex-gateway-desktop`。 |
+| macOS Intel / Apple Silicon | 解压对应的 `-macos-desktop-*.tar.gz`，在 Finder 打开 `rcmaker-desktop.app`。应用包由框架进行 ad-hoc 签名。 |
+
+官方桌面包使用控制台地址 `http://127.0.0.1:28910/`。自定义控制台端口时，可使用 CLI 包或按所需端口重新构建桌面包。
+
+### Windows CLI · x64
 
 在 PowerShell 执行：
 
@@ -52,7 +64,7 @@ irm https://raw.githubusercontent.com/runchance/rcmaker-codex-gateway/master/.gi
 
 打开脚本提示的安装目录，双击 **`rcmaker-codex-gateway.exe`** 启动。
 
-### Linux / macOS · x64 与 ARM64
+### Linux / macOS CLI · x64 与 ARM64
 
 在 Bash 执行：
 
@@ -74,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/runchance/rcmaker-codex-gateway/mas
 
 ## 源码安装
 
-**适合参与开发，或自行维护 PHP 环境的用户。** 先准备 PHP 8.1–8.5 与 Composer；扩展和环境检查见[源码安装手册](docs/user-guide.zh-CN.md#source-install)。
+**适合参与开发，或自行维护 PHP 环境的用户。** 先准备 PHP 8.5.12 或更高版本及 Composer。所需扩展见[源码安装手册](docs/user-guide.zh-CN.md#source-install)。
 
 ```bash
 git clone https://github.com/runchance/rcmaker-codex-gateway.git
@@ -84,6 +96,12 @@ php index.php start
 ```
 
 部署参数可按需参照 [`.env.example`](.env.example) 配置。源码与二进制启动后，均按下面的流程接入 Codex。
+
+### 升级到新版框架
+
+网关已从 `runchance/rcmaker-framework` 3.x 升级到统一框架 `runchance/rcmaker-php` v1.2.2。源码用户更新仓库后运行 `composer install`，按已提交的锁文件安装依赖。发行包内置 PHP 8.6，沿用外置配置和数据库。
+
+升级二进制版前先停止旧实例，并备份 `data/` 和 `.env`。将它们放在新程序所在目录。macOS 桌面版应放在 `rcmaker-desktop.app` 同级目录。[发布手册](.github/RELEASING.md)记录了 tag 规则和构建校验。
 
 <a id="quick-start"></a>
 

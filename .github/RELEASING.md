@@ -11,7 +11,7 @@ git tag -a v1.0.0 -m "RCMAKER AI Gateway v1.0.0"
 git push origin v1.0.0
 ```
 
-`release.yml` validates the tag, generates release notes, then builds these five targets in parallel:
+`release.yml` validates the tag, generates release notes, then builds CLI and desktop variants for each target:
 
 | Platform | Architecture | Native GitHub runner | Archive |
 | --- | --- | --- | --- |
@@ -21,32 +21,33 @@ git push origin v1.0.0
 | macOS | Intel / x86_64 | macos-15-intel | tar.gz |
 | macOS | Apple Silicon / aarch64 | macos-15 | tar.gz |
 
-All builds use **PHP 8.5**, **source encryption**, locked production Composer dependencies, and the existing validated framework repair. The native `RC\Cli\BuildBinary` compiler owns encryption and packaging. A private staging directory contains the generated version metadata; the source `config/release.php` stays at `dev`.
+Release binaries bundle **PHP 8.6** and use the native `RC\Cli\BuildBinary` from the locked `runchance/rcmaker-php` package. The builder applies the committed component profile and PHP source encryption in a private staging directory. It writes the tag and build mode into that copy of `config/release.php`. Desktop builds select the existing `console` static app.
 
-Every build checks the actual executable header and CPU, PHAR signature, protected PHP payload, exclusion rules, archive contents, and SHA-256. Its native runner executes `--version` and `--build-info` without bootstrapping the gateway. Only after all five targets pass does the publisher create or resume a draft, verify every uploaded asset, and publish it. A failed build cannot expose a partial public Release.
+Each native runner checks the executable format and CPU, PHAR signature, source protection, and package hashes. Its `--version` and `--build-info` queries return package identity and extension information before gateway bootstrap. macOS desktop builds also check the signature and executable inside the archived `.app`. The publisher creates or resumes a draft after all ten builds pass, verifies the assets, and publishes the completed Release.
 
 No personal access token, translation API key, or custom signing secret is required. The publishing job uses GitHub's built-in `GITHUB_TOKEN` with `contents: write`; preparation and build jobs have read access. There is no automatic cleanup job or Actions deletion permission. GitHub Actions must be enabled in the destination repository. The hosted runtime/protection tools are obtained through the framework's official artifact repository. These packages are not Apple-notarized or Authenticode-signed.
 
-The Release includes twelve assets: four Unix executables, five archives, English notes, `SHA256SUMS`, and `release-manifest.json`. **Windows is ZIP only**: its standalone EXE is excluded from Actions uploads and new Release assets. It is still compiled, encrypted and smoke-tested before upload; the publisher verifies the executable inside the ZIP against its SHA-256, byte count and PE/CPU header. The schema-2 manifest retains this executable's metadata, and `SHA256SUMS` retains its extracted-file hash for one-click installer compatibility. The Release page and newly uploaded notes are English only. Each archive contains the executable, licensing notices, and the sample `.env.example`; it contains no real `.env`, `data/`, browser profile, credential, log, test, CI, AI, or development directory. First startup creates external `data/`. Keep existing `data/` and your external `.env` when upgrading.
+The schema-3 Release includes 17 assets. It retains the CLI archives and four Unix CLI executables and adds five desktop archives. The remaining assets are the English notes, `SHA256SUMS`, and `release-manifest.json`. Desktop filenames follow `rcmaker-codex-gateway-<tag>-<platform>-desktop-<arch>` with ZIP on Windows and tar.gz on Linux and macOS. The publisher validates the Windows executables inside their ZIPs and records the extracted-file hashes in `SHA256SUMS` for installer compatibility. Packages carry the application, licensing notices and `.env.example`. Keep external `data/` and `.env` when upgrading.
 
-Extract the archive for your system. Run `rcmaker-codex-gateway.exe` on Windows or `./rcmaker-codex-gateway` on Linux/macOS. A directly downloaded Unix executable needs `chmod +x`. The startup banner and `--version` show the exact release tag.
+The [README](../README.md#desktop-packages) covers desktop launch commands, platform requirements, and the console port. The startup banner and `--version` show the exact release tag.
 
 ### Notes and reruns
 
 - The first version gets initial-release notes. Later versions compare with the highest lower ancestral SemVer tag; unrelated development tags are ignored. Stable releases ignore prerelease baselines. `v1.1.0-beta.1` is automatically marked as a prerelease.
 - Default notes display every English change directly, without truncating the commit range. English commit titles remain a fallback. Chinese titles require reviewed English details; empty category placeholders and invented translations are not published.
-- Add one `Release-Note-EN:` field per public change to every product commit; no Chinese counterpart is required:
+- Add one `Release-Note-EN:` line per public change. Use `Release-Note-ZH:` for the corresponding Chinese commit description. The release preflight and public Release page read English notes.
 
   ```text
   Release-Note-EN: Preserve tool receipts when a stream is interrupted.
+  Release-Note-ZH: 在流中断时保留工具回执。
   ```
 
 - To replace the generated prose for a particular version, commit `.github/release-notes/v1.0.0.en.md` **before** creating its tag. An empty override or Chinese text in this English file is rejected. Legacy `.zh-CN.md` overrides are ignored.
 - To repair missing or incorrect notes on an immutable historical commit, add `.github/release-notes/commits/<full-sha>.en.json`, a nonempty JSON array of single-line English changes. The release reads it from the tagged tree; it overrides that commit's note fields without exposing its private body or rewriting history. A version override still takes precedence.
 - Run `node .github/scripts/release-notes.cjs --check` after committing and before tagging. The lightweight `release-note-preflight.yml` also checks pushes and pull requests, including the most recent release range and a just-tagged HEAD. Missing notes are reported together. Fixes must be committed into the tree selected by the release tag: rerunning an old tag does not load newer branch files. Do not move an already published release tag to repair its notes.
-- In Actions, choose **Release encrypted binaries → Run workflow**, enter an existing tag, and leave **publish** disabled for a full build rehearsal. Enable it to retry a failed publication. An incomplete draft can resume. A published Release is verified against its existing manifest and never overwritten with newly encrypted bytes, including schema-1 releases with a standalone Windows EXE and older bilingual releases.
+- In Actions, open **Release encrypted CLI and desktop binaries → Run workflow** and enter a tag containing the new framework's release files. Leave **publish** disabled for a build rehearsal. Enable it to retry a failed publication. The publisher resumes incomplete drafts and verifies published releases against their original manifests, including schema-1 and schema-2 proofs.
 - Upload transport failures and HTTP 5xx responses are reconciled against the draft before retrying, with at most four upload attempts. Complete files are reused only after size and SHA-256 verification; a confirmed empty `starter` left by HTTP 502 may be removed from that draft. Unknown in-progress uploads, duplicate files, permission/rate-limit errors and checksum mismatches stop publication with diagnostic details. Server cooldowns are honored; excessive cooldowns leave the draft for a later run.
-- To apply a publishing-script fix to an existing tag, push the fix to the branch selected in **Run workflow**, enter the unchanged release tag, and enable **publish**. Build inputs remain pinned to the tag; the publisher comes from the workflow commit. **Re-run failed jobs** on an old run still uses that run's old workflow commit and does not load the newer publisher.
+- To apply a publishing-script fix to a tag with these build files, use **Run workflow** from the branch containing the fix. Build inputs come from the tag and the publisher comes from the workflow commit. Historical tags can be rerun from their original workflow runs.
 - `release-checks.yml` runs isolated CI contract tests for changes to the automation or version entry points. Dependabot opens monthly PRs for pinned Action updates; it does not auto-merge them.
 
 ### Storage and retention
@@ -57,7 +58,7 @@ This public repository uses standard GitHub-hosted runners, covered by GitHub's 
 
 Larger hosted runners, private-repository storage and Git LFS have separate billing rules; this workflow does not use larger runners or LFS for its release files. Existing published assets are never deleted or rewritten on reruns. Only stale or unexpected assets in the current unpublished draft can be replaced. To rebuild after Actions artifacts have expired, rerun the entire workflow or start a new manual run.
 
-The remote GitHub runners and public upload can only be verified after pushing this automation to the destination repository. Local acceptance verifies the scripts, workflow syntax, isolated failure paths, and a real encrypted Windows package; it does not claim an executed Linux/macOS production gateway.
+The hosted jobs verify native package metadata and publication. Test the desktop window on the intended operating system before adopting a package for daily use.
 
 References: [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), [Release API](https://docs.github.com/en/rest/releases/releases), [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
 
@@ -72,30 +73,30 @@ git tag -a v1.0.0 -m "RCMAKER AI Gateway v1.0.0"
 git push origin v1.0.0
 ```
 
-自动生成英文发布说明，随后并行构建 Windows x64、Linux x64/ARM64、macOS Intel/Apple Silicon 五份包。全部使用 **PHP 8.5 + 源码加密**，沿用框架原生构建器、锁定的生产依赖和已经验证的框架补丁。构建 tag 写入隔离副本，不修改源码开发版的 `dev`。
+工作流自动生成英文发布说明，并为 Windows x64、Linux x64/ARM64、macOS Intel/Apple Silicon 各构建 CLI 和桌面版。发行包内置 **PHP 8.6**。原生 `RC\Cli\BuildBinary` 使用锁文件中的 `runchance/rcmaker-php`、已提交的组件配置和 PHP 源码加密。构建 tag 和模式写入隔离副本。桌面版选择现有 `console` 静态应用。
 
-每份包检查真实可执行格式与 CPU、PHAR 签名、PHP 加密、排除规则、归档内容及 SHA-256；对应原生 runner 再执行不启动服务的版本查询。五份全部通过后，才创建或接回 Release 草稿，上传并核对全部附件，最后公开发布。失败不会发布残缺版本。
+每份包检查可执行格式、CPU、PHAR 签名、源码保护及 SHA-256。原生 runner 通过 `--version` 和 `--build-info` 在网关初始化前查询版本和扩展。macOS 桌面包还验证归档内的 `.app` 签名和实际可执行文件。十份构建全部通过后，发布器才处理草稿、核对附件并公开发布。
 
 无需额外配置个人 Token、翻译 API Key 或签名密钥；使用 GitHub 自带 Token，发布任务有 `contents: write`，准备和编译任务为只读。没有自动清理任务，也不申请 Actions 删除权限。新仓库需要开启 Actions。PHP 与保护工具由框架官方资源库提供；本方案未包含 Apple 公证或 Windows Authenticode 签名。
 
-Release 共 12 个附件：四份 Unix 可执行文件、五份压缩包、一份英文说明、`SHA256SUMS` 和总构建清单。**Windows 只上传 ZIP，不上传独立 EXE**，包括 Actions 构建产物和新 Release 附件。EXE 仍先完成加密编译及版本冒烟测试，发布器从 ZIP 中读取并核对 EXE 的哈希、大小、PE 格式及 CPU；总清单使用 schema 2，仍保留 EXE 的元数据和解压后哈希，一键安装脚本继续正常校验。发布页面及新说明附件只使用英文。Windows 下载 ZIP，Linux/macOS 下载 tar.gz。包内只保留运行程序、许可证说明和 `.env.example` 示例，不包含真实凭据、数据、浏览器登录资料、日志或开发辅助目录。首次启动自动创建外部 `data/`；升级时保留已有 `data/` 与外置 `.env`。
+Release 使用 schema 3，共 17 个附件。保留五份 CLI 压缩包和四份 Unix CLI 可执行文件，新增五份桌面压缩包，其余为英文说明、`SHA256SUMS` 和总构建清单。桌面包文件名为 `rcmaker-codex-gateway-<tag>-<系统>-desktop-<架构>`，Windows 使用 ZIP，Linux 和 macOS 使用 tar.gz。发布器校验 Windows ZIP 内的 EXE，解压后的文件哈希仍记入 `SHA256SUMS`，供一键安装脚本校验。安装包包含程序、许可证和 `.env.example`。升级时保留外置 `data/` 与 `.env`。
 
-启动 Banner 和 `--version` 显示完整 tag。Windows 解压后运行 `rcmaker-codex-gateway.exe`；Linux/macOS 运行 `./rcmaker-codex-gateway`。直接下载 Unix 可执行文件时先执行 `chmod +x`。
+桌面版启动方式、系统依赖和端口见[中文 README](../README.zh-CN.md#桌面版)。启动 Banner 和 `--version` 显示完整 tag。
 
-首版自动生成首发说明；后续按上一合法祖先版本计算变更，忽略开发标签。预发布标签如 `v1.1.0-beta.1` 自动标记预发布。发布页直接展开全部英文修改，不截断提交范围，也不退成空分类或“查看提交详情”。每个产品提交须按公开修改逐条填写 `Release-Note-EN:`。英文标题可直接显示；中文标题须提供英文说明，不伪造翻译或公开未标记正文。
+首版自动生成首发说明，后续按上一合法祖先版本计算变更。预发布标签如 `v1.1.0-beta.1` 会自动标记。提交时用 `Release-Note-EN:` 逐行填写公开变更，可添加 `Release-Note-ZH:` 作为中文提交说明。发布预检和 Release 页面读取英文说明。英文标题可作为回退，中文标题需要英文说明。
 
 已存在提交遗漏说明时，可补交 `.github/release-notes/commits/<完整SHA>.en.json`，内容为非空英文单行说明数组，覆盖该提交的说明字段，无需改写历史。整版 `.github/release-notes/<tag>.en.md` 仍具有最高优先级。两种文件只从发布 tag 对应的已提交树读取。
 
 提交后、打 tag 前运行 `node .github/scripts/release-notes.cjs --check`；独立轻量预检也会在 push 和 PR 时运行，覆盖最近版本范围和刚打 tag 的 HEAD，一次列出所有缺项。修复必须包含在发布 tag 指向的提交中，重跑旧 tag 不会加载分支上的新文件；不要为补说明移动已经正式发布的 tag。
 
-Actions 中可手动运行 **Release encrypted binaries**：输入已有 tag，关闭 **publish** 可先做完整构建演练；开启则进行发布或失败重试。草稿可以续传，已经公开的版本只验证、不覆盖。工作流检查自动运行，依赖 Action 固定 SHA，Dependabot 每月提交更新 PR。
+Actions 中可手动运行 **Release encrypted CLI and desktop binaries**。选择已包含新版发布文件的 tag，关闭 **publish** 可做完整构建演练，开启后可发布或重试。发布器可以续传草稿，已公开版本按其原始清单验证。依赖 Action 使用固定 SHA，Dependabot 每月提交更新 PR。
 
 上传网络故障或 HTTP 5xx 后，发布器先核对草稿附件，最多尝试上传四次。已完成文件通过大小与 SHA-256 校验后直接复用；HTTP 502 留下且确认仍为空的 `starter` 可在当前草稿内清理。状态不明的进行中上传、重复附件、权限／限流错误和校验不一致会停止发布并保留诊断原因。遵守服务端等待时间；等待要求过长时保留草稿，稍后再运行。
 
-要让已有 tag 使用修复后的发布脚本，先将修复推送到分支，再在 **Run workflow** 选择该分支，输入原 tag 并开启 **publish**。二进制源代码仍固定为原 tag，只有发布器取自所选工作流提交。旧运行的 **Re-run failed jobs** 仍使用旧工作流提交，不会加载新的发布脚本；无需因此移动版本标签。
+已包含新版构建文件的 tag 可在 **Run workflow** 选择带修复的分支，使用更新后的发布器。构建源代码仍取自原 tag。历史 tag 可通过原工作流记录重跑。
 
 历史 Release、下载附件和 Git tags 均保留，不再发布一个版本就删除旧版本。GitHub Release 没有总容量或下载带宽限制，每个 Release 最多 1,000 个附件，每个附件小于 2 GiB；这些附件不写入 Git 仓库，也不使用 Git LFS。
 
 公开仓库使用标准 GitHub runner 属于免费 Actions 使用范围。本工作流不主动删除中间构建产物，改为遵循仓库配置的保留期（默认 90 天，公开仓库可设 1–90 天），便于失败重试。Actions 产物到期不影响 Release 下载。大规格 runner、私有仓库存储和 Git LFS 另有计费规则，本工作流没有使用大规格 runner 或 LFS 保存发布文件。重跑时兼容旧版含独立 EXE 的 schema-1 清单及历史中英说明，不修改已经公开的附件；仅替换当前未发布草稿中的错误或多余附件。产物到期后需要重新编译时，重跑全部任务或新建手动运行。
 
-GitHub 的五平台运行与公开上传需要在推送到新仓库后完成首轮验证。本地已验证脚本、工作流语法、隔离失败路径和真实 Windows 加密包，没有把本地检查当作 Linux/macOS 网关的实机验收。
+GitHub 托管任务负责校验原生包的版本和发布流程。桌面窗口和应用功能在目标系统上验收。
