@@ -54,7 +54,7 @@ Download the archive with `-desktop-` in its name from [Releases](https://github
 
 The desktop window uses the bundled console address `http://127.0.0.1:28910/`. Use the CLI package or build your own desktop package if you need a different console port.
 
-On Ubuntu systems that restrict unprivileged user namespaces, private Chrome may require a system sandbox helper. If RCMAKER reports `BROWSER_LINUX_SANDBOX_UNAVAILABLE`, install the official 64-bit Google Chrome Stable Debian package and retry opening the login page. RCMAKER runs its private Chrome executable and profile while using `/opt/google/chrome/chrome-sandbox` as needed. [Google Chrome for Linux](https://www.google.com/chrome/) · [Chromium sandbox documentation](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
+On Ubuntu/Debian x86_64, opening the login page downloads a small, verified Chromium sandbox helper if the private Chrome browser needs one. Approve the system installation prompt to continue opening the page. The desktop application and Chrome run under your regular desktop account. [Chromium sandbox documentation](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
 
 ### CLI on Windows · x64
 

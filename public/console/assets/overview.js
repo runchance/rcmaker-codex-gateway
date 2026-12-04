@@ -426,7 +426,11 @@
                 continue;
             }
             if (row.status === 'succeeded') return row.result || {};
-            if (row.status === 'failed') throw new Error(row.result ? I18n.error(row.result.message || I18n.t('浏览器操作失败。'), row.result.code) : I18n.t('浏览器操作失败。'));
+            if (row.status === 'failed') {
+                const error = new Error(I18n.error(row.result?.message || I18n.t('浏览器操作失败。'), row.result?.code));
+                error.code = row.result?.code;
+                throw error;
+            }
             await sleep(pollIntervalMs);
         }
         const error = new Error(I18n.t('操作等待超时，请稍后重试。'));
@@ -456,7 +460,9 @@
                 const state = await Gateway.request('/api/browser');
                 if (state.status === 'ready' && state.worker_ready && Number(state.screenshot_sequence) > 0) return state;
                 if (state.status === 'stopped' || state.status === 'error') {
-                    throw new Error(I18n.error(state.last_error || I18n.t('浏览器操作失败。'), state.last_error));
+                    const error = new Error(I18n.error(state.last_error || I18n.t('浏览器操作失败。'), state.last_error));
+                    error.code = state.last_error;
+                    throw error;
                 }
                 await sleep(500);
             }
@@ -631,6 +637,20 @@
         if (screenshotObjectUrl) URL.revokeObjectURL(screenshotObjectUrl);
         screenshotObjectUrl = null;
     }
+    /** Provision a missing sandbox during an explicit login action and retry the same network revision once. */
+    async function openLoginPage(progressId) {
+        const body = {revision: Number(snapshot.network.saved.id)};
+        try {
+            return await browserCommand('/api/browser/login', body, 300000);
+        } catch (error) {
+            if (error.code !== 'BROWSER_LINUX_SANDBOX_UNAVAILABLE') throw error;
+        }
+        progress(progressId, I18n.t('正在下载 Chrome 沙箱组件。系统弹出授权窗口时，请确认安装。'));
+        await browserCommand('/api/browser/setup-linux-sandbox', body, 500000, 500);
+        progress(progressId, I18n.t('正在打开项目自己的 ChatGPT 登录页面…'));
+        return browserCommand('/api/browser/login', body, 300000);
+    }
+
     /** Optional native-window controls share the private browser, without replacing the old setup action handlers. */
     async function nativeBrowser(mode, prefix) {
         if (busy || accountResetPending || accountResetting || !snapshot || !snapshot.runtimeReady) return;
@@ -638,7 +658,7 @@
         busy = true; loading(button, true, I18n.t('正在处理…'));
         try {
             if (mode === 'show' && snapshot.browser.status !== 'ready') {
-                await browserCommand('/api/browser/login', {revision: Number(snapshot.network.saved.id)}, 300000);
+                await openLoginPage(prefix === 'account' ? 'account-progress' : 'tools-progress');
             }
             await browserCommand('/api/browser/native-window', {mode}, 60000);
             progress(prefix === 'account' ? 'account-progress' : 'tools-progress', mode === 'show'
@@ -657,7 +677,7 @@
         const button = byId('account-start'); busy = true; loading(button, true, I18n.t('正在打开…'));
         progress('account-progress', I18n.t('正在打开项目自己的 ChatGPT 登录页面…'));
         try {
-            await browserCommand('/api/browser/login', {revision: Number(snapshot.network.saved.id)}, 300000);
+            await openLoginPage('account-progress');
             progress('account-progress', I18n.t('页面已打开，请在下方完成登录。')); await refreshScreenshot(); await refresh();
         } catch (e) { progress('account-progress', e.message, 'warning'); }
         finally { busy = false; loading(button, false); }

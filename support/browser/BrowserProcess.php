@@ -81,6 +81,9 @@ final class BrowserProcess
         if (!function_exists('proc_open')) {
             throw new GatewayError('BROWSER_PROCESS_UNAVAILABLE', '当前 PHP 环境不允许启动本机浏览器。', 503);
         }
+        if (PHP_OS_FAMILY === 'Linux' && function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            throw new GatewayError('BROWSER_ROOT_UNSUPPORTED', 'Chrome 需要以普通 Linux 桌面用户运行。', 422);
+        }
         if ($revision['mode'] === 'unconfigured') {
             throw new GatewayError('NETWORK_UNCONFIGURED', '请先保存直连或 HTTP 代理配置。', 422);
         }
@@ -150,8 +153,8 @@ final class BrowserProcess
             $stderr = (string) @file_get_contents($launch['stderr_log'], false, null, 0, 16 * 1024);
             if (str_contains($stderr, 'No usable sandbox!')
                 || str_contains($stderr, 'The SUID sandbox helper binary was found, but is not configured correctly.')) {
-                return new GatewayError('BROWSER_LINUX_SANDBOX_UNAVAILABLE',
-                    '内置 Chrome 找不到可用的 Linux 沙箱。请安装官方 Google Chrome Stable 提供的沙箱组件，然后重试。', 503);
+                return new GatewayError(LinuxBrowserSandbox::UNAVAILABLE,
+                    '内置 Chrome 找不到可用的 Linux 沙箱。', 503);
             }
         }
         return new GatewayError('BROWSER_PROCESS_EXITED', '内置 Chrome 在准备就绪前退出。请查看浏览器启动日志。', 503);
@@ -225,7 +228,7 @@ final class BrowserProcess
             if (is_string($value) && $value !== '') $environment[$name] = $value;
         }
         if (PHP_OS_FAMILY === 'Linux') {
-            $sandbox = self::linuxSystemSandbox();
+            $sandbox = LinuxBrowserSandbox::helper();
             if ($sandbox !== null) $environment['CHROME_DEVEL_SANDBOX'] = $sandbox;
             $authority = getenv('XAUTHORITY');
             if (is_string($authority)) {
@@ -302,26 +305,6 @@ final class BrowserProcess
         return $alias;
     }
 
-    /**
-     * Let private Chrome fall back to the official system package's sandbox when user namespaces are restricted.
-     * @return string|null The trusted, executable setuid helper at the package's fixed path, if installed.
-     */
-    private static function linuxSystemSandbox(): ?string
-    {
-        $helper = '/opt/google/chrome/chrome-sandbox';
-        clearstatcache(true, $helper);
-        if (realpath($helper) !== $helper || !is_file($helper) || !is_executable($helper)) return null;
-        $stat = @stat($helper);
-        if ($stat === false || $stat['uid'] !== 0 || ($stat['mode'] & 04001) !== 04001
-            || ($stat['mode'] & 0022) !== 0) return null;
-
-        for ($directory = dirname($helper); $directory !== '/'; $directory = dirname($directory)) {
-            $stat = @lstat($directory);
-            if ($stat === false || $stat['uid'] !== 0 || ($stat['mode'] & 0022) !== 0
-                || ($stat['mode'] & 0170000) !== 0040000) return null;
-        }
-        return $helper;
-    }
     /** Preserve bounded terminal logging while forwarding installer observations to the owning worker. */
     private static function ensureBundled(array $revision, ?callable $progress = null): array
     {

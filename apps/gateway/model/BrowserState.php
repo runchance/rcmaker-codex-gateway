@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace app\gateway\model;
 
 use app\gateway\database\Schema;
+use support\browser\LinuxBrowserSandbox;
 
 /** Persistent private-browser control state and bounded command queue shared by API and browser worker. */
 final class BrowserState
@@ -204,14 +205,18 @@ final class BrowserState
             self::assertProfileResetIdle();
         }
         if ($action === 'restart') self::assertRestartIdle();
-        if ($action === 'start') {
-            // Auto-start and a simultaneous login click must observe the same pending launch.
-            $pendingStart = $db->table('gateway_browser_commands')->where('action', 'start')
-                ->where('status', 'IN', ['queued', 'running'])->order([['id', 'ASC']])->find('id');
-            if ($pendingStart === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器启动状态暂不可读取。', 503);
-            if (is_array($pendingStart)) return (int) $pendingStart['id'];
+        if ($action === 'setup_linux_sandbox'
+            && ($state['status'] !== 'stopped' || $state['last_error'] !== LinuxBrowserSandbox::UNAVAILABLE)) {
+            throw new GatewayError('BROWSER_SANDBOX_SETUP_NOT_NEEDED', '当前浏览器无需安装 Linux 沙箱组件。', 409);
         }
-        if (!in_array($action, ['start', 'restart', 'install', 'reset_profile'], true) && $state['status'] === 'stopped') {
+        if (in_array($action, ['start', 'setup_linux_sandbox'], true)) {
+            // Concurrent console requests share one launch or one setup authorization prompt.
+            $pending = $db->table('gateway_browser_commands')->where('action', $action)
+                ->where('status', 'IN', ['queued', 'running'])->order([['id', 'ASC']])->find('id');
+            if ($pending === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器启动状态暂不可读取。', 503);
+            if (is_array($pending)) return (int) $pending['id'];
+        }
+        if (!in_array($action, ['start', 'restart', 'install', 'reset_profile', 'setup_linux_sandbox'], true) && $state['status'] === 'stopped') {
             throw new GatewayError('BROWSER_NOT_RUNNING', '请先启动受控浏览器。', 409);
         }
         if ($documentBound && $state['lease_mode'] !== $requiredLease) {
@@ -386,7 +391,7 @@ final class BrowserState
                     // of the start/install command that makes its own execution possible.
                     if ($state['status'] !== 'ready') {
                         // A queued login/native operation cannot overtake slow Chrome startup.
-                        $query->where('action', 'IN', ['install', 'start', 'restart', 'stop', 'reset_profile']);
+                        $query->where('action', 'IN', ['install', 'setup_linux_sandbox', 'start', 'restart', 'stop', 'reset_profile']);
                     } else $query->where('action', '<>', 'composer_suggestion');
                     $row = $query->order([['id', 'ASC']])->find();
                     if ($row === null && $state['status'] === 'ready') {
@@ -414,7 +419,7 @@ final class BrowserState
             }
             // Connector verification navigates to its own check page. A harmless page change
             // after enqueue must not discard the automatic runtime recheck before it starts.
-            $documentBound = !in_array($row['action'], ['install', 'start', 'restart', 'stop', 'reset_profile', 'lease', 'new_tab', 'switch_tab', 'close_tab', 'chatgpt_text', 'verify_connector', 'native_window', 'composer_suggestion'], true);
+            $documentBound = !in_array($row['action'], ['install', 'setup_linux_sandbox', 'start', 'restart', 'stop', 'reset_profile', 'lease', 'new_tab', 'switch_tab', 'close_tab', 'chatgpt_text', 'verify_connector', 'native_window', 'composer_suggestion'], true);
             if ($row['action'] === 'probe_models') $documentBound = false;
             $pageIndependent = in_array($row['action'], ['chatgpt_text', 'verify_connector', 'reset_profile', 'restart', 'composer_suggestion'], true);
             if ((!$pageIndependent && (int) $row['surface_generation'] !== (int) $state['surface_generation'])

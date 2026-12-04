@@ -35,6 +35,12 @@ if (($argv[1] ?? '') === '--gateway-runtime-guard') {
     require ROOT_PATH . '/support/process/runtime-guard.php';
     exit;
 }
+if (($argv[1] ?? '') === '--gateway-linux-sandbox') {
+    define('IS_SCRIPT', true);
+    require_once ROOT_PATH . '/vendor/autoload.php';
+    $revision = json_decode((string) stream_get_contents(STDIN, 16384), true);
+    exit(is_array($revision) ? \support\browser\LinuxBrowserSandbox::install($revision) : 13);
+}
 if (($argv[1] ?? '') === '--gateway-mcp') {
     array_splice($argv, 1, 1);
     require ROOT_PATH . '/apps/gateway/http/mcp-entry.php';

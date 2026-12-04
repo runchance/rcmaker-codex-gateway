@@ -8,7 +8,7 @@ final class GatewayEntrypoint
     /** @param string $mode Internal entry mode. @param array $arguments Child arguments. @return array */
     public static function command(string $mode, array $arguments = []): array
     {
-        if (!in_array($mode, ['--gateway-mcp', '--gateway-runtime-guard'], true)) {
+        if (!in_array($mode, ['--gateway-mcp', '--gateway-runtime-guard', '--gateway-linux-sandbox'], true)) {
             throw new \InvalidArgumentException('Unknown gateway child mode.');
         }
         // Micro SFX may expose an empty PHP_BINARY. The native executable, rather than

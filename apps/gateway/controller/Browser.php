@@ -16,6 +16,7 @@ use app\gateway\model\TunnelRuntime;
 use support\browser\BrowserProcess;
 use support\browser\BrowserRuntime;
 use support\browser\ChromeForTestingRuntime;
+use support\browser\LinuxBrowserSandbox;
 
 /** Local private-browser setup API. Browser I/O stays queued to the dedicated worker. */
 final class Browser
@@ -103,6 +104,22 @@ final class Browser
             NetworkSettings::revision($revision);
             return ['id' => BrowserState::enqueue('install', ['revision' => $revision], false), 'status' => 'queued',
                 'wait_timeout_seconds' => ChromeForTestingRuntime::installWaitTimeoutSeconds()];
+        }, 202);
+    }
+
+    /** @return mixed Queue the missing Linux sandbox setup requested from the local sign-in flow. */
+    public function setupLinuxSandbox(Request $request)
+    {
+        return $this->respond($request, function () use ($request): array {
+            $body = $this->body($request, ['revision']);
+            try {
+                $revision = (int) validator()->check($body['revision'] ?? 0, ['rule' => 'pint', 'name' => '网络配置版本']);
+            } catch (\Throwable) {
+                throw new GatewayError('INVALID_BROWSER_INSTALL', '请选择有效的网络配置。');
+            }
+            NetworkSettings::revision($revision);
+            return ['id' => BrowserState::enqueue('setup_linux_sandbox', ['revision' => $revision], false),
+                'status' => 'queued'];
         }, 202);
     }
 

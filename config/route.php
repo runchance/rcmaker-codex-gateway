@@ -23,6 +23,7 @@ Route::post('/api/network/test', GatewayRoute::handler(Network::class, 'test'));
 Route::get('/api/network/tests/{id:\d+}', GatewayRoute::handler(Network::class, 'testResult'));
 Route::get('/api/browser', GatewayRoute::handler(Browser::class, 'read'));
 Route::post('/api/browser/install', GatewayRoute::handler(Browser::class, 'install'));
+Route::post('/api/browser/setup-linux-sandbox', GatewayRoute::handler(Browser::class, 'setupLinuxSandbox'));
 Route::post('/api/browser/login', GatewayRoute::handler(Browser::class, 'login'));
 Route::post('/api/browser/native-window', GatewayRoute::handler(Browser::class, 'nativeWindow'));
 Route::post('/api/browser/connector/verify', GatewayRoute::handler(Browser::class, 'verifyConnector'));

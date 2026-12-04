@@ -106,6 +106,10 @@ final class BrowserRuntime
     private float $lastTaskCleanup = 0.0;
     private bool $autoStartAttempted = false;
     private ?int $pendingStartCommand = null;
+    /** @var array{id:int,code:string,message:string,detail:string}|null */
+    private ?array $startupFailure = null;
+    /** @var array{id:int,process:?resource,exit?:int}|null */
+    private ?array $sandboxSetup = null;
     private float $startDeadline = 0.0;
     private string $startupStage = 'idle';
     /** The first browser profile can need one bounded, pre-ready restart; never used for live Web tasks. */
@@ -174,6 +178,7 @@ final class BrowserRuntime
     /** Stop the exact project-owned browser when the browser worker itself is shutting down. */
     public function shutdown(): void
     {
+        if (is_resource($this->sandboxSetup['process'] ?? null)) @proc_terminate($this->sandboxSetup['process']);
         Schema::initialize();
         $state = BrowserState::state();
         $profile = (string) Config::get('gateway', 'browser_profile_dir');
@@ -247,6 +252,14 @@ final class BrowserRuntime
         if (microtime(true) - $this->lastLoginIdentityCheck >= 5.0) {
             $this->lastLoginIdentityCheck = microtime(true);
             try { \app\gateway\model\BrowserLoginLifecycle::pollCodexIdentity(); } catch (\Throwable) {}
+        }
+        if ($this->startupFailure !== null) {
+            $this->publishStartupFailure();
+            return;
+        }
+        if ($this->sandboxSetup !== null) {
+            $this->pollLinuxSandboxSetup();
+            return;
         }
         $state = BrowserState::state();
         if ((int) ($state['profile_reset_required'] ?? 0) === 1) {
@@ -350,11 +363,10 @@ final class BrowserRuntime
     {
         $id = $this->pendingStartCommand;
         if ($id === null) return;
-        BrowserState::finish($id, false, ['code' => $code, 'message' => $message, 'detail' => $this->startupStage]);
         $this->pendingStartCommand = null;
+        $this->startupFailure = ['id' => $id, 'code' => $code, 'message' => $message, 'detail' => $this->startupStage];
         $this->startupPlan = null;
         $this->startupPageCreation = null;
-        $this->commandBusy = false;
         $failedState = BrowserState::state();
         try {
             $pid = (int) ($failedState['browser_pid'] ?? 0);
@@ -372,11 +384,23 @@ final class BrowserRuntime
         $this->taskDownloadsReady = false;
         @unlink(self::screenshotPath());
         $this->clearMonitorScreenshots();
-        BrowserState::write([
-            'status' => 'stopped', 'browser_pid' => null, 'debug_port' => null, 'network_revision' => null,
-            'active_target' => null, 'session_id' => null, 'url' => '', 'title' => '', 'tabs_json' => '[]',
-            'screenshot_sequence' => 0, 'screenshot_mime' => null, 'last_error' => $code,
-        ]);
+        $this->publishStartupFailure();
+    }
+
+    /** Publish the stopped state with its failed receipt so the console can start recovery immediately. */
+    private function publishStartupFailure(): void
+    {
+        $failure = $this->startupFailure;
+        Schema::transaction(static function () use ($failure): void {
+            BrowserState::write([
+                'status' => 'stopped', 'browser_pid' => null, 'debug_port' => null, 'network_revision' => null,
+                'active_target' => null, 'session_id' => null, 'url' => '', 'title' => '', 'tabs_json' => '[]',
+                'screenshot_sequence' => 0, 'screenshot_mime' => null, 'last_error' => $failure['code'],
+            ]);
+            BrowserState::finish($failure['id'], false, ['code' => $failure['code'], 'message' => $failure['message'], 'detail' => $failure['detail']]);
+        });
+        $this->startupFailure = null;
+        $this->commandBusy = false;
     }
 
     /** Let other queued commands run while a deferred command waits for its prerequisite. */
@@ -902,6 +926,7 @@ final class BrowserRuntime
         try {
             match ($action) {
                 'install' => $this->installRuntime((int) $command['id'], $payload),
+                'setup_linux_sandbox' => $this->setupLinuxSandbox((int) $command['id'], $payload),
                 'start' => $this->startBrowser((int) $command['id'], $payload),
                 'restart' => $this->restartBrowser((int) $command['id'], $payload),
                 'native_window' => $this->nativeWindow((int) $command['id'], $payload),
@@ -1368,6 +1393,57 @@ final class BrowserRuntime
             'version' => (string) ($runtime['version'] ?? ''),
             'platform' => (string) ($runtime['platform'] ?? ''),
         ]);
+    }
+
+    /** Start the user-requested sandbox setup in an isolated CLI child after a confirmed Chrome startup failure. */
+    private function setupLinuxSandbox(int $commandId, array $payload): void
+    {
+        $state = BrowserState::state();
+        if ($state['status'] !== 'stopped' || $state['last_error'] !== LinuxBrowserSandbox::UNAVAILABLE) {
+            $this->failCommand($commandId, 'BROWSER_SANDBOX_SETUP_NOT_NEEDED', '当前浏览器无需安装 Linux 沙箱组件。');
+            return;
+        }
+        if (!LinuxBrowserSandbox::canInstall()) throw LinuxBrowserSandbox::failure(12);
+
+        // The script process doesn't own a database connection. Pass the already selected
+        // immutable revision on stdin instead of exposing its credentials in process arguments.
+        $revision = NetworkSettings::revision((int) $payload['revision']);
+        $networkInput = tmpfile();
+        if ($networkInput === false) throw LinuxBrowserSandbox::failure(13);
+        try {
+            $input = json_encode($revision, JSON_THROW_ON_ERROR);
+            if (fwrite($networkInput, $input) !== strlen($input) || !rewind($networkInput)) throw LinuxBrowserSandbox::failure(13);
+            $entry = \support\process\GatewayEntrypoint::command('--gateway-linux-sandbox');
+            $process = @proc_open(['/usr/bin/timeout', '--foreground', '470s', ...$entry], [
+                0 => $networkInput, 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a'],
+            ], $pipes, phar_path());
+        } finally {
+            fclose($networkInput);
+        }
+        if (!is_resource($process)) throw LinuxBrowserSandbox::failure(12);
+        $this->sandboxSetup = ['id' => $commandId, 'process' => $process];
+    }
+
+    /** Collect the installer exit while keeping the browser worker heartbeat and console responsive. */
+    private function pollLinuxSandboxSetup(): void
+    {
+        if (is_resource($this->sandboxSetup['process'])) {
+            $status = proc_get_status($this->sandboxSetup['process']);
+            if ($status['running']) return;
+            $exit = proc_close($this->sandboxSetup['process']);
+            $this->sandboxSetup['process'] = null;
+            $this->sandboxSetup['exit'] = $status['exitcode'] >= 0 ? $status['exitcode'] : $exit;
+        }
+        $exit = $this->sandboxSetup['exit'];
+        $id = $this->sandboxSetup['id'];
+        if ($exit === 0 && LinuxBrowserSandbox::helper() !== null) {
+            BrowserState::write(['last_error' => null]);
+            $this->finishCommand($id, ['installed' => true]);
+        } else {
+            $failure = LinuxBrowserSandbox::failure($exit === 124 ? 15 : $exit);
+            $this->failCommand($id, $failure->errorCode, $failure->getMessage());
+        }
+        $this->sandboxSetup = null;
     }
 
     /** Start the private Chrome once; complete only after both CDP transports and a real frame exist. */
