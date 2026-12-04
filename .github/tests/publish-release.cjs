@@ -388,8 +388,12 @@ test('new publication ignores leftover Chinese files and rejects Chinese in Engl
     assert.equal(unused.calls.length, 0);
 });
 
-test('workflow preserves releases and artifacts, excludes standalone EXEs after native smoke tests', async () => {
+test('workflow cross-builds on Windows and queries metadata only for Windows packages', async () => {
     const workflow = await fsp.readFile(path.join(__dirname, '../workflows/release.yml'), 'utf8');
+    const build = workflow.slice(workflow.indexOf('\n  build:'), workflow.indexOf('\n  publish:'));
+    assert.match(build, /^    runs-on: windows-2025$/m);
+    assert.doesNotMatch(build, /matrix\.target\.runner|apt-get|libwebkit2gtk/);
+    assert.match(build, /- name: Query Windows package metadata\r?\n\s+if: matrix\.target\.platform == 'windows'/);
     assert.doesNotMatch(workflow, /^  cleanup:|actions: write|cleanup-release-storage|retention-days:/m);
     assert.match(workflow, /!\$\{\{ runner\.temp \}\}\/rcmaker-release-assets\/\*\.exe/);
     assert.ok(workflow.indexOf('run: node .github/scripts/smoke-binary.cjs') < workflow.indexOf('!\$\{\{ runner.temp'));

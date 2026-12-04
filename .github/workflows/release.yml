@@ -56,7 +56,7 @@ jobs:
     name: PHP 8.6 ${{ matrix.mode }} / ${{ matrix.target.platform }} ${{ matrix.target.arch }}
     needs: prepare
     timeout-minutes: 35
-    runs-on: ${{ matrix.target.runner }}
+    runs-on: windows-2025
     strategy:
       fail-fast: false
       matrix:
@@ -64,19 +64,14 @@ jobs:
         target:
           - platform: windows
             arch: x86_64
-            runner: windows-2025
           - platform: linux
             arch: x86_64
-            runner: ubuntu-24.04
           - platform: linux
             arch: aarch64
-            runner: ubuntu-24.04-arm
           - platform: macos
             arch: x86_64
-            runner: macos-15-intel
           - platform: macos
             arch: aarch64
-            runner: macos-15
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -95,23 +90,19 @@ jobs:
         with:
           php-version: '8.5'
           update: true
-          extensions: curl, openssl, zip, mbstring, pdo_sqlite, sqlite3, sockets, sodium
+          extensions: curl, openssl, zip, mbstring
           coverage: none
           ini-values: phar.readonly=0, memory_limit=512M
           tools: composer:v2
       - name: Install locked production dependencies
         run: composer install --no-dev --prefer-dist --no-interaction --no-progress --optimize-autoloader --no-plugins --no-scripts
-      - name: Install the Linux desktop runtime libraries
-        if: runner.os == 'Linux' && matrix.mode == 'desktop'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0
       - name: Build, encrypt, verify payload and package
         env:
           RELEASE_WORK_DIR: ${{ runner.temp }}/rcmaker-release-work
           RELEASE_OUTPUT_DIR: ${{ runner.temp }}/rcmaker-release-assets
         run: php -d phar.readonly=0 .github/scripts/build-release.php
-      - name: Execute encrypted package metadata on its native architecture
+      - name: Query Windows package metadata
+        if: matrix.target.platform == 'windows'
         env:
           RELEASE_OUTPUT_DIR: ${{ runner.temp }}/rcmaker-release-assets
           RELEASE_SMOKE_REPORT: ${{ runner.temp }}/rcmaker-release-smoke.json

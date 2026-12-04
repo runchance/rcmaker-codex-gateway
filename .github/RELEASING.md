@@ -11,19 +11,19 @@ git tag -a v1.0.0 -m "RCMAKER AI Gateway v1.0.0"
 git push origin v1.0.0
 ```
 
-`release.yml` validates the tag, generates release notes, then builds CLI and desktop variants for each target:
+`release.yml` validates the tag and generates release notes. The CLI and desktop jobs for each target run in parallel on Windows Server 2025:
 
-| Platform | Architecture | Native GitHub runner | Archive |
-| --- | --- | --- | --- |
-| Windows | x86_64 | windows-2025 | ZIP |
-| Linux | x86_64 | ubuntu-24.04 | tar.gz |
-| Linux | ARM64 / aarch64 | ubuntu-24.04-arm | tar.gz |
-| macOS | Intel / x86_64 | macos-15-intel | tar.gz |
-| macOS | Apple Silicon / aarch64 | macos-15 | tar.gz |
+| Platform | Architecture | Archive |
+| --- | --- | --- |
+| Windows | x86_64 | ZIP |
+| Linux | x86_64 | tar.gz |
+| Linux | ARM64 / aarch64 | tar.gz |
+| macOS | Intel / x86_64 | tar.gz |
+| macOS | Apple Silicon / aarch64 | tar.gz |
 
 Release binaries bundle **PHP 8.6** and use the native `RC\Cli\BuildBinary` from the locked `runchance/rcmaker-php` package. The builder applies the committed component profile and PHP source encryption in a private staging directory. It writes the tag and build mode into that copy of `config/release.php`. Desktop builds select the existing `console` static app.
 
-Each native runner checks the executable format and CPU, PHAR signature, source protection, and package hashes. Its `--version` and `--build-info` queries return package identity and extension information before gateway bootstrap. macOS desktop builds also check the signature and executable inside the archived `.app`. The publisher creates or resumes a draft after all ten builds pass, verifies the assets, and publishes the completed Release.
+The build host needs PHP and Composer. The framework downloads the Micro runtime for each target and encrypts the source with its Windows tool. It verifies the executable format and CPU, PHAR signature, source protection, package hashes, and macOS app signature. Windows packages also report their version and extensions through `--version` and `--build-info` before gateway bootstrap. GTK and WebKitGTK are Linux desktop runtime requirements. The publisher verifies the assets after all ten builds pass and publishes the completed Release.
 
 No personal access token, translation API key, or custom signing secret is required. The publishing job uses GitHub's built-in `GITHUB_TOKEN` with `contents: write`; preparation and build jobs have read access. There is no automatic cleanup job or Actions deletion permission. GitHub Actions must be enabled in the destination repository. The hosted runtime/protection tools are obtained through the framework's official artifact repository. These packages are not Apple-notarized or Authenticode-signed.
 
@@ -58,7 +58,7 @@ This public repository uses standard GitHub-hosted runners, covered by GitHub's 
 
 Larger hosted runners, private-repository storage and Git LFS have separate billing rules; this workflow does not use larger runners or LFS for its release files. Existing published assets are never deleted or rewritten on reruns. Only stale or unexpected assets in the current unpublished draft can be replaced. To rebuild after Actions artifacts have expired, rerun the entire workflow or start a new manual run.
 
-The hosted jobs verify native package metadata and publication. Test the desktop window on the intended operating system before adopting a package for daily use.
+The hosted jobs verify release artifacts and publication. Test the desktop window on the intended operating system before adopting a package for daily use.
 
 References: [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), [Release API](https://docs.github.com/en/rest/releases/releases), [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
 
@@ -73,9 +73,9 @@ git tag -a v1.0.0 -m "RCMAKER AI Gateway v1.0.0"
 git push origin v1.0.0
 ```
 
-工作流自动生成英文发布说明，并为 Windows x64、Linux x64/ARM64、macOS Intel/Apple Silicon 各构建 CLI 和桌面版。发行包内置 **PHP 8.6**。原生 `RC\Cli\BuildBinary` 使用锁文件中的 `runchance/rcmaker-php`、已提交的组件配置和 PHP 源码加密。构建 tag 和模式写入隔离副本。桌面版选择现有 `console` 静态应用。
+工作流自动生成英文发布说明，并统一在 Windows Server 2025 上并行打包 Windows x64、Linux x64/ARM64、macOS Intel/Apple Silicon 的 CLI 和桌面版。发行包内置 **PHP 8.6**。原生 `RC\Cli\BuildBinary` 使用锁文件中的 `runchance/rcmaker-php`、已提交的组件配置和 PHP 源码加密。构建 tag 和模式写入隔离副本。桌面版选择现有 `console` 静态应用。
 
-每份包检查可执行格式、CPU、PHAR 签名、源码保护及 SHA-256。原生 runner 通过 `--version` 和 `--build-info` 在网关初始化前查询版本和扩展。macOS 桌面包还验证归档内的 `.app` 签名和实际可执行文件。十份构建全部通过后，发布器才处理草稿、核对附件并公开发布。
+构建端准备 PHP 和 Composer。框架下载各目标平台的 Micro，用 Windows 工具加密源码，并检查可执行格式、CPU、PHAR 签名、源码保护、SHA-256 和 macOS 应用签名。Windows 包另通过 `--version` 和 `--build-info` 在网关初始化前查询版本和扩展。GTK 和 WebKitGTK 由 Linux 桌面运行环境提供。十份构建全部通过后，发布器核对附件并公开发布。
 
 无需额外配置个人 Token、翻译 API Key 或签名密钥；使用 GitHub 自带 Token，发布任务有 `contents: write`，准备和编译任务为只读。没有自动清理任务，也不申请 Actions 删除权限。新仓库需要开启 Actions。PHP 与保护工具由框架官方资源库提供；本方案未包含 Apple 公证或 Windows Authenticode 签名。
 
@@ -99,4 +99,4 @@ Actions 中可手动运行 **Release encrypted CLI and desktop binaries**。选�
 
 公开仓库使用标准 GitHub runner 属于免费 Actions 使用范围。本工作流不主动删除中间构建产物，改为遵循仓库配置的保留期（默认 90 天，公开仓库可设 1–90 天），便于失败重试。Actions 产物到期不影响 Release 下载。大规格 runner、私有仓库存储和 Git LFS 另有计费规则，本工作流没有使用大规格 runner 或 LFS 保存发布文件。重跑时兼容旧版含独立 EXE 的 schema-1 清单及历史中英说明，不修改已经公开的附件；仅替换当前未发布草稿中的错误或多余附件。产物到期后需要重新编译时，重跑全部任务或新建手动运行。
 
-GitHub 托管任务负责校验原生包的版本和发布流程。桌面窗口和应用功能在目标系统上验收。
+GitHub 托管任务负责校验发行包和发布流程。桌面窗口和应用功能在目标系统上验收。
