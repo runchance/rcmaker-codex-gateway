@@ -2080,12 +2080,7 @@ final class TaskLedger
             }
             $chat = TaskWebChat::state((string)$turn['task_id']);
             if (($chat['mode'] ?? 'temporary') !== 'regular' || !empty($chat['conversation_id'])) return;
-            $db = SDB(null, 'medoo', 'sqlite');
-            $existing = $db->table('gateway_task_events')->where('task_id', (string)$turn['task_id'])
-                ->where('turn_id', (string)$turn['id'])->where('response_id', $responseId)
-                ->where('surface_id', (string)$surface['id'])
-                ->where('event_type', 'initial_regular_chat_empty_observed')->count();
-            if ($existing > 0) return;
+            if (TaskPageRetirement::initialRegularStageOriginUnlocked($job, $turn, (string) $surface['document_nonce'])) return;
             self::eventUnlocked((string)$turn['task_id'], (string)$turn['id'], $responseId,
                 (string)$surface['id'], 'initial_regular_chat_empty_observed', [
                     'generation_id'=>(string)$turn['generation_id'],
@@ -3481,7 +3476,7 @@ final class TaskLedger
             'completion_action_visible','content_present','transport_recovery_visible','transport_failed',
             'transport_settled','ui_receipts_settled','request_finished','fence_drained',
             'source_receipt_present','has_artifacts','stopped_thinking_visible','network_retry_available','connection_reused',
-            'upload_pending','upload_error','duplicate','from_service_worker','from_disk_cache',
+            'upload_pending','upload_error','duplicate','native_input_observed','from_service_worker','from_disk_cache',
             'conversation_replacement_available','same_terminal'] as $key) {
             if (is_bool($metadata[$key] ?? null)) $facts[$key] = $metadata[$key];
         }
@@ -3490,7 +3485,7 @@ final class TaskLedger
             'tool_invocations_pending','tool_receipts_pending','mcp_activities_pending',
             'request_bytes','received_bytes','encoded_bytes','data_events','last_data_age_ms',
             'browser_elapsed_ms','browser_last_data_age_ms','response_headers_ms','retry_after_seconds',
-            'expected_count','matched_count','wait_budget_ms'] as $key) {
+            'expected_count','matched_count','preview_count','wait_budget_ms'] as $key) {
             if (is_int($metadata[$key] ?? null)) $facts[$key] = max(0, min(2147483647, $metadata[$key]));
         }
         if (is_int($metadata['http_status'] ?? null) && $metadata['http_status'] >= 100 && $metadata['http_status'] <= 599) {

@@ -465,16 +465,20 @@ final class ContextRecovery
             $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
             $readOnlyFallback = is_array($job) && $job['operation_kind'] !== 'response' && $code === 'CHATGPT_SURFACE_MISSING';
             $stagingCompact = is_array($job) && $staging && $job['operation_kind'] === 'compact_v2';
+            $lostStaging = $code === 'CHATGPT_SURFACE_MISSING' && ($job['operation_kind'] ?? '') === 'response'
+                && (int) ($job['transport_stage_sent'] ?? 0) > 0;
             if (!is_array($job) || !in_array($job['status'], ['queued','running'], true) || (int) $job['repair_count'] > ($readOnlyFallback ? 1 : 0)
-                || $job['submit_intent_at'] !== null || $job['accepted_at'] !== null || (!$staging && (int) $job['transport_stage_sent'] > 0)
+                || $job['submit_intent_at'] !== null || $job['accepted_at'] !== null
+                || (!$staging && !$lostStaging && (int) $job['transport_stage_sent'] > 0)
                 || $job['output_text'] !== '' || ($job['operation_kind'] !== 'response' && !$readOnlyFallback && !$stagingCompact)) return null;
             if ($missingModel && TaskWebChat::temporaryModelSwitch($job) === null) return null;
-            if ($staging && !self::inertStagingUnlocked($job)) return null;
+            if (($staging || $lostStaging) && !self::inertStagingUnlocked($job)) return null;
             $turn = $db->table('gateway_task_turns')->where('id', $job['durable_turn_id'])->find();
             $surface = $db->table('gateway_browser_surfaces')->where('id', $job['surface_id'])->find();
             if (!is_array($turn) || $turn['status'] !== 'queued' || (int) $turn['deadline_at'] <= time()
                 || !is_array($surface) || !in_array($surface['status'], ['ready','attaching','reserved','busy'], true)) return null;
             $chat = TaskWebChat::state((string) $job['task_id']);
+            if ($lostStaging && !self::canReplaceLostStagingUnlocked($job, $turn, $surface, $chat)) return null;
             if ($chat['mode'] === 'regular' && !empty($chat['conversation_id'])) {
                 // Ordinary chats keep their remote history. A disposable target is never permission to replay it.
                 $regularBudget = json_decode($job['budget_json'], true, 128, JSON_THROW_ON_ERROR);
@@ -662,11 +666,41 @@ final class ContextRecovery
                 'surface_id'=>$surface['id'],'event_type'=>'unsent_surface_rebuilt',
                 'data_json'=>json_encode(['cause'=>$code,'generation'=>(int)$surface['generation']+1,'context_hash'=>hash('sha256',ContextHistory::canonical($context)),
                     'discarded_transaction'=>$job['transport_transaction_id'],'final_commit_sent'=>false,
-                    'retired_surface_id'=>$retiredSurfaceId]),'created_at'=>time()])) {
+                    'retired_surface_id'=>$retiredSurfaceId] + ($lostStaging ? ['inert_stage_only'=>true] : [])), 'created_at'=>time()])) {
                 throw new GatewayError('storage_unavailable','页面恢复证据无法保存。',503);
             }
             return ['target_id'=>$surface['target_id'],'command_id'=>$job['command_id']];
         });
+    }
+
+    /** Check the current owner and acknowledged context-only sends before discarding a staging page. */
+    private static function canReplaceLostStagingUnlocked(array $job, array $turn, array $surface, array $chat): bool
+    {
+        $sent = (int) $job['transport_stage_sent'];
+        if ($sent < 1 || $sent !== (int) $job['transport_stage_acked'] || $sent >= (int) $job['transport_parts_total']
+            || !empty($turn['error_code']) || empty($surface['target_id'])
+            || $turn['response_id'] !== $job['id'] || $turn['generation_id'] !== $job['generation_id']
+            || $turn['epoch_id'] !== $job['epoch_id'] || $surface['epoch_id'] !== $job['epoch_id']
+            || $surface['task_id'] !== $job['task_id'] || $turn['task_id'] !== $job['task_id']
+            || $turn['surface_id'] !== $surface['id']) return false;
+
+        if ($chat['mode'] === 'regular' && (!empty($chat['conversation_id'])
+            || !TaskPageRetirement::initialRegularStageOriginUnlocked($job, $turn, (string) $surface['document_nonce']))) return false;
+
+        $db = SDB(null, 'medoo', 'sqlite');
+        $owner = $db->table('gateway_tasks')->where('id', $job['task_id'])->where('status', 'active')
+            ->where('current_epoch_id', $job['epoch_id'])->find('id');
+        if (!is_array($owner)) return false;
+        $stages = $db->table('gateway_web_messages')->where('response_id', $job['id'])->where('direction', 'outbound')
+            ->where('kind', 'stage')->where('status', 'accepted')->where('purpose', 'context_stage')->count();
+        $outsideStages = $db->table('gateway_web_messages')->where('response_id', $job['id'])
+            ->where('kind', 'NOT IN', ['stage','stage_ack','stage_ack_repair'])->count();
+        $unconfirmedRepairs = $db->table('gateway_web_messages')->where('response_id', $job['id'])->where('direction', 'outbound')
+            ->where('kind', 'stage_ack_repair')->where('status', '<>', 'accepted')->count();
+        if (!is_numeric($stages) || !is_numeric($outsideStages) || !is_numeric($unconfirmedRepairs)) {
+            throw new GatewayError('storage_unavailable', 'Multipart stage evidence could not be read.', 503);
+        }
+        return (int) $stages === $sent && (int) $outsideStages === 0 && (int) $unconfirmedRepairs === 0;
     }
 
     /**

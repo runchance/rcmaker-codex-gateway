@@ -6931,6 +6931,14 @@ JS;
                 // A saved ordinary chat can lose its loaded App catalog between messages.
                 // Refresh this exact unsent page before any retained-page rebuild/error path.
                 if (($turn['web_chat']['mode'] ?? 'temporary') === 'regular') {
+                    try {
+                        if ($this->deferRetainedConnectorWhileReceiptsSettle($responseId,
+                            fn() => $this->waitTaskConnectorMenu($responseId, $connectorName, $attempt, $deadline,
+                                $expectedNonce, $isCurrent))) return;
+                    } catch (GatewayError $failure) {
+                        $this->taskFailTurn($responseId, $failure->errorCode, $failure->getMessage(), true);
+                        return;
+                    }
                     // An old menu observer must not fail a message that already moved on.
                     if (empty($turn['continuation_sending']) && (!empty($turn['sent_at']) || !empty($turn['accepted'])
                         || empty($turn['connector_preparing']))) return;
@@ -7612,6 +7620,7 @@ JS;
         $expected = [];
         $files = [];
         $mimeTypes = [];
+        $byteSizes = [];
         $imageOnly = true;
         foreach ($attachments as $attachment) {
             if (!is_array($attachment) || !is_string($attachment['filename'] ?? null) || !is_string($attachment['path'] ?? null)) {
@@ -7621,28 +7630,36 @@ JS;
             $expected[] = (string) $attachment['filename'];
             $files[] = (string) $attachment['path'];
             $mimeTypes[] = (string) ($attachment['mime_type'] ?? '');
+            $byteSizes[] = (int) ($attachment['byte_size'] ?? 0);
             if (($attachment['kind'] ?? null) !== 'image') $imageOnly = false;
         }
         $deadline ??= min((float) $turn['deadline'], microtime(true) + self::TASK_SEND_READY_SECONDS);
+        $uploadKey = self::taskAttachmentUploadKey($responseId, $turn);
+        $observeNativeSelection = $imageOnly && min($byteSizes) > 0;
         $this->evaluateTask($responseId, WebModelPage::attachmentStateExpression($expected, $imageOnly, $mimeTypes,
-            ($turn['web_chat']['mode'] ?? 'temporary') === 'regular'),
-            function ($stateError, $state) use ($responseId, $expected, $files, $imageOnly, $deadline, $owner): void {
+            ($turn['web_chat']['mode'] ?? 'temporary') === 'regular',
+            $observeNativeSelection ? ['key'=>$uploadKey, 'byte_sizes'=>$byteSizes] : []),
+            function ($stateError, $state) use ($responseId, $expected, $files, $imageOnly, $deadline, $owner,
+                $uploadKey, $observeNativeSelection): void {
                 if ($this->modelReadbackOwner($responseId) !== $owner) return;
                 if ($stateError === null && is_array($state) && !empty($state['ok'])) {
-                    $this->waitTaskSendReady($responseId, min((float)$this->chatGptTurns[$responseId]['deadline'],
-                        microtime(true) + self::TASK_SEND_READY_SECONDS));
+                    $this->waitTaskSendReady($responseId, $this->chatGptTurns[$responseId]['attachment_wait_deadline'] ??
+                        min((float)$this->chatGptTurns[$responseId]['deadline'], microtime(true) + self::TASK_SEND_READY_SECONDS));
                     return;
                 }
                 // An existing or pending upload must be observed, never assigned again.
-                // Duplicate/error chips can have matched_count=0 without an empty tray.
-                if ($stateError === null && is_array($state) && ((int) ($state['matched_count'] ?? 0) > 0
-                    || !empty($state['duplicate']) || !empty($state['upload_pending']) || !empty($state['upload_error']))) {
+                // Unnamed previews and duplicate/error cards can have matched_count=0.
+                if (($this->chatGptTurns[$responseId]['attachment_assignment'] ?? null) === $uploadKey
+                    || ($stateError === null && is_array($state) && ((int) ($state['present_count'] ?? $state['matched_count'] ?? 0) > 0
+                        || !empty($state['duplicate']) || !empty($state['upload_pending']) || !empty($state['upload_error'])
+                        || !empty($state['native_input_observed']) || !empty($state['input_has_files'])))) {
                     $this->waitTaskAttachmentsAccepted($responseId, $expected, $imageOnly,
-                        $this->taskAttachmentDeadline($responseId));
+                        $this->taskAttachmentDeadline($responseId), $owner);
                     return;
                 }
                 if ($stateError !== null || !is_array($state) || (int) ($state['input_count'] ?? 0) !== 1
-                    || !is_string($state['input_selector'] ?? null) || $state['input_selector'] === '') {
+                    || !is_string($state['input_selector'] ?? null) || $state['input_selector'] === ''
+                    || ($observeNativeSelection && empty($state['image_upload_armed']))) {
                     if (microtime(true) < $deadline) {
                         Timer::add(0.25, fn() => $this->prepareTaskAttachments($responseId, $deadline, $owner), null, false);
                         return;
@@ -7654,13 +7671,13 @@ JS;
                         . ', attachments=' . count($expected) . ']');
                     return;
                 }
-                $this->setTaskAttachmentFiles($responseId, $files, $expected, $imageOnly, (string) $state['input_selector'], $deadline);
+                $this->setTaskAttachmentFiles($responseId, $files, $expected, $imageOnly, (string) $state['input_selector'], $deadline, $uploadKey);
             });
     }
 
-    /** Resolve the owned file input and assign local paths using native CDP. */
+    /** Resolve the owned file input and assign local paths at most once per browser draft. */
     private function setTaskAttachmentFiles(string $responseId, array $files, array $expected,
-        bool $imageOnly, string $selector, float $deadline): void
+        bool $imageOnly, string $selector, float $deadline, string $uploadKey): void
     {
         $turn = $this->chatGptTurns[$responseId] ?? null;
         if (!is_array($turn)) return;
@@ -7678,7 +7695,7 @@ JS;
         };
         $this->taskCdp->send('DOM.getDocument', ['depth' => 1, 'pierce' => true], $sessionId,
             function ($documentError, $document) use ($responseId, $sessionId, $files, $expected, $imageOnly,
-                $selector, $deadline, $current, $retry): void {
+                $selector, $deadline, $current, $retry, $uploadKey, $owner): void {
                 if (!$current()) return;
                 $rootId = is_array($document) ? (int) ($document['root']['nodeId'] ?? 0) : 0;
                 if ($documentError !== null || $rootId < 1) {
@@ -7689,7 +7706,7 @@ JS;
                     'nodeId' => $rootId,
                     'selector' => $selector,
                 ], $sessionId, function ($queryError, $query) use ($responseId, $sessionId, $files, $expected,
-                    $imageOnly, $deadline, $current, $retry): void {
+                    $imageOnly, $deadline, $current, $retry, $uploadKey, $owner): void {
                     if (!$current()) return;
                     $nodes = is_array($query) && is_array($query['nodeIds'] ?? null) ? $query['nodeIds'] : [];
                     $nodeId = count($nodes) === 1 ? (int) $nodes[0] : 0;
@@ -7697,20 +7714,29 @@ JS;
                         $retry();
                         return;
                     }
-                    if (!isset($this->chatGptTurns[$responseId])) return;
+                    if (($this->chatGptTurns[$responseId]['attachment_assignment'] ?? null) === $uploadKey) return;
+                    $this->chatGptTurns[$responseId]['attachment_assignment'] = $uploadKey;
                     $uploadDeadline = $this->taskAttachmentDeadline($responseId);
                     $this->taskCdp->send('DOM.setFileInputFiles', ['files' => array_values($files), 'nodeId' => $nodeId], $sessionId,
-                        function ($setError) use ($responseId, $expected, $imageOnly, $uploadDeadline, $current): void {
+                        function ($setError) use ($responseId, $expected, $imageOnly, $uploadDeadline, $current, $owner): void {
                             if (!$current()) return;
                             if ($setError !== null && ($setError['message'] ?? '') !== 'BROWSER_CDP_TIMEOUT') {
                                 $this->taskFailTurn($responseId, 'CHATGPT_ATTACHMENT_UPLOAD_FAILED', 'ChatGPT 未接受本地附件输入。');
                                 return;
                             }
-                            if (!isset($this->chatGptTurns[$responseId])) return;
-                            $this->waitTaskAttachmentsAccepted($responseId, $expected, $imageOnly, $uploadDeadline);
+                            $this->waitTaskAttachmentsAccepted($responseId, $expected, $imageOnly, $uploadDeadline, $owner);
                         }, 10.0);
                 }, min(10.0, max(0.1, $deadline - microtime(true))));
             }, min(10.0, max(0.1, $deadline - microtime(true))));
+    }
+
+    /** Use the same upload witness after reattaching to this exact draft document. */
+    private static function taskAttachmentUploadKey(string $responseId, array $turn): string
+    {
+        return hash('sha256', implode('|', [
+            (string) ($turn['logical_response_id'] ?? $responseId), (string) ($turn['document_nonce'] ?? ''),
+            (string) ($turn['transport_transaction_id'] ?? ''), (string) ($turn['continuation_marker'] ?? ''),
+        ]));
     }
 
     /** Start one upload budget per physical turn; callbacks and partial chips never renew it. */
@@ -7733,7 +7759,8 @@ JS;
         $turn = $this->chatGptTurns[$responseId] ?? null;
         if (!is_array($turn)) return;
         $started = (float) ($turn['attachment_wait_started_at'] ?? microtime(true));
-        $facts = array_intersect_key($state, array_flip(['matched_count', 'upload_pending', 'upload_error', 'duplicate']));
+        $facts = array_intersect_key($state, array_flip(['matched_count', 'preview_count', 'native_input_observed',
+            'upload_pending', 'upload_error', 'duplicate']));
         $facts += ['expected_count' => count((array) ($turn['attachments'] ?? [])),
             'elapsed_ms' => (int) round(max(0.0, microtime(true) - $started) * 1000),
             'wait_budget_ms' => (int) round(max(0.0, (float) ($turn['attachment_wait_deadline'] ?? $started) - $started) * 1000)];
@@ -7741,13 +7768,15 @@ JS;
     }
 
     /** Wait for exact files and finished upload UI within the same deadline, using this task's pinned chat mode. */
-    private function waitTaskAttachmentsAccepted(string $responseId, array $expected, bool $imageOnly, float $deadline): void
+    private function waitTaskAttachmentsAccepted(string $responseId, array $expected, bool $imageOnly, float $deadline, ?array $owner = null): void
     {
-        if (!isset($this->chatGptTurns[$responseId])) return;
+        $owner ??= $this->modelReadbackOwner($responseId);
+        if ($owner === null || $this->modelReadbackOwner($responseId) !== $owner) return;
+        $turn = $this->chatGptTurns[$responseId];
         $this->evaluateTask($responseId, WebModelPage::attachmentStateExpression($expected, $imageOnly, [],
-            ($this->chatGptTurns[$responseId]['web_chat']['mode'] ?? 'temporary') === 'regular'),
-            function ($error, $state) use ($responseId, $expected, $imageOnly, $deadline): void {
-                if (!isset($this->chatGptTurns[$responseId])) return;
+            ($turn['web_chat']['mode'] ?? 'temporary') === 'regular', ['key'=>self::taskAttachmentUploadKey($responseId, $turn)]),
+            function ($error, $state) use ($responseId, $expected, $imageOnly, $deadline, $owner): void {
+                if ($this->modelReadbackOwner($responseId) !== $owner) return;
                 if ($error === null && is_array($state) && !empty($state['ok'])) {
                     $this->recordTaskAttachmentObservation($responseId, 'attachment_ready', $state);
                     // File chips appear before upload/indexing enables Send. Preserve the
@@ -7756,7 +7785,7 @@ JS;
                     return;
                 }
                 if (microtime(true) < $deadline) {
-                    Timer::add(0.10, fn() => $this->waitTaskAttachmentsAccepted($responseId, $expected, $imageOnly, $deadline), null, false);
+                    Timer::add(0.10, fn() => $this->waitTaskAttachmentsAccepted($responseId, $expected, $imageOnly, $deadline, $owner), null, false);
                     return;
                 }
                 $alerts = is_array($state['alerts'] ?? null) ? implode(' | ', array_slice($state['alerts'], -3)) : '';
@@ -8167,9 +8196,12 @@ JS;
         $expected = array_values(array_map(static fn(array $attachment): string => (string) $attachment['filename'], $attachments));
         $imageOnly = !in_array(false, array_map(static fn(array $attachment): bool =>
             ($attachment['kind'] ?? null) === 'image', $attachments), true);
+        $owner = $this->modelReadbackOwner($responseId);
+        if ($owner === null) return;
         $this->evaluateTask($responseId, WebModelPage::attachmentStateExpression($expected, $imageOnly, [],
-            ($turn['web_chat']['mode'] ?? 'temporary') === 'regular'),
-            function ($error, $state) use ($responseId): void {
+            ($turn['web_chat']['mode'] ?? 'temporary') === 'regular', ['key'=>self::taskAttachmentUploadKey($responseId, $turn)]),
+            function ($error, $state) use ($responseId, $owner): void {
+                if ($this->modelReadbackOwner($responseId) !== $owner) return;
                 if ($error !== null || !is_array($state) || empty($state['ok'])) {
                     $this->taskFailTurn($responseId, 'CHATGPT_ATTACHMENT_INTEGRITY_LOST', '发送前附件状态发生变化，已停止发送。');
                     return;
@@ -11021,6 +11053,8 @@ JS;
         }
         $logicalResponseId = (string)($turn['logical_response_id'] ?? $responseId);
         try {
+            if ($this->deferRetainedConnectorWhileReceiptsSettle($responseId,
+                fn() => $this->rebuildUnavailableRetainedConnector($responseId))) return;
             $job = ResponseJob::execution($logicalResponseId);
             $retry = TaskLedger::prepareConnectorNoStartRetry($logicalResponseId, (string)$job['prompt'],
                 (string)$turn['owner_incarnation'], (int)$turn['fencing_version'],
@@ -11043,6 +11077,54 @@ JS;
         if ($commandId > 0) {
             Timer::add(0.02, fn() => $this->prepareTaskSurface($logicalResponseId, $commandId, false), null, false);
         }
+    }
+
+    /** Wait on this unsent continuation and its own active tool receipts before handling a menu timeout. */
+    private function deferRetainedConnectorWhileReceiptsSettle(string $responseId, callable $resume): bool
+    {
+        $turn = $this->chatGptTurns[$responseId] ?? null;
+        $marker = (string) ($turn['continuation_marker'] ?? '');
+        if (!is_array($turn) || empty($turn['continuation_sending']) || empty($turn['connector_preparing'])
+            || !empty($turn['sent_at']) || !empty($turn['steering_send_marker'])
+            || ($turn['compaction_phase'] ?? null) === 'preparing' || $marker === '') return false;
+
+        $owner = $this->modelReadbackOwner($responseId);
+        $logicalId = (string) ($turn['logical_response_id'] ?? $responseId);
+        $ledger = TaskLedger::pollExecution($logicalId);
+        $job = $ledger['job'];
+        $surface = $ledger['surface'];
+        $durableTurn = $ledger['turn'];
+        if ($owner === null || $durableTurn['response_id'] !== $logicalId || $durableTurn['generation_id'] !== $job['generation_id']
+            || ($turn['generation_id'] ?? null) !== $job['generation_id']
+            || $surface['id'] !== $turn['surface_id'] || $surface['document_nonce'] !== $turn['document_nonce']
+            || $surface['owner_incarnation'] !== $turn['owner_incarnation'] || $surface['session_id'] !== $turn['session_id']
+            || (int) $surface['fencing_version'] !== (int) $turn['fencing_version']
+            || !in_array($durableTurn['status'], ['submitted','running'], true) || !empty($durableTurn['error_code'])) return true;
+        if ($job['operation_kind'] !== 'response' || empty($job['mcp_binding_id'])) return false;
+        $state = TaskLedger::continuationState($logicalId, forBrowserObservation: true);
+        if (empty($state['pending']) || ($state['marker'] ?? null) !== $marker) return true;
+
+        $send = SDB(null, 'medoo', 'sqlite')->table('gateway_web_messages')->where('response_id', $logicalId)
+            ->where('direction', 'outbound')->where('kind', 'continuation')->where('sha256', hash('sha256', (string) $turn['prompt']))->find('id');
+        if ($send === false) throw new GatewayError('storage_unavailable', 'Continuation submission evidence could not be read.', 503);
+        if ($send !== null) return true;
+        $wait = $turn['connector_receipt_wait'] ?? [];
+        $now = microtime(true);
+        if (($wait['owner'] ?? null) !== $owner) {
+            $wait = ['owner'=>$owner, 'deadline'=>min((float) $turn['deadline'], (float) $durableTurn['deadline_at'],
+                $now + self::TASK_CONNECTOR_READY_SECONDS), 'scheduled'=>false];
+        }
+        if ($now >= $wait['deadline'] || !ToolBroker::hasUnsettledCallsUnlocked($job['mcp_binding_id'])) return false;
+        if ($wait['scheduled']) return true;
+
+        $wait['scheduled'] = true;
+        $this->chatGptTurns[$responseId]['connector_receipt_wait'] = $wait;
+        Timer::add(min(0.5, $wait['deadline'] - $now), function () use ($responseId, $owner, $resume): void {
+            if ($this->modelReadbackOwner($responseId) !== $owner) return;
+            $this->chatGptTurns[$responseId]['connector_receipt_wait']['scheduled'] = false;
+            $resume();
+        }, null, false);
+        return true;
     }
 
     /**

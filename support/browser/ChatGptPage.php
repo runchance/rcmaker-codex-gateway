@@ -1141,20 +1141,26 @@ JS;
      * @param list<string> $filenames Exact attachment basenames expected in the composer.
      * @param bool $imageOnly Require decoded image previews instead of document cards.
      * @param list<string> $mimeTypes Optional validated MIME types, in filename order.
-     * @param bool $ordinaryChat Allow owned unique inputs and ChatGPT's numbered aliases of gateway-hashed image names.
-     * @return string Read-only DOM expression; names alone never prove upload completion.
+     * @param bool $ordinaryChat Enable saved-chat composer input selection.
+     * @param array{key?:string,byte_sizes?:list<int>} $upload Optional document-scoped batch witness. Sizes arm a
+     *     native input observer before assignment, while a key alone only reads that witness.
+     * @return string DOM expression; attachment readiness requires complete, owned preview evidence.
+     * @throws \JsonException If the input metadata cannot be serialized.
      */
-    public static function attachmentStateExpression(array $filenames, bool $imageOnly = true, array $mimeTypes = [], bool $ordinaryChat = false): string
+    public static function attachmentStateExpression(array $filenames, bool $imageOnly = true, array $mimeTypes = [],
+        bool $ordinaryChat = false, array $upload = []): string
     {
         $expected = json_encode(array_values($filenames), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $mimes = json_encode(array_values($mimeTypes), JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        return self::wrap(str_replace(['__EXPECTED__', '__IMAGE_ONLY__', '__MIME_TYPES__', '__ORDINARY_CHAT__'],
-            [$expected, $imageOnly ? 'true' : 'false', $mimes, $ordinaryChat ? 'true' : 'false'], <<<'JS'
+        $witness = json_encode($upload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        return self::wrap(str_replace(['__EXPECTED__', '__IMAGE_ONLY__', '__MIME_TYPES__', '__ORDINARY_CHAT__', '__UPLOAD__'],
+            [$expected, $imageOnly ? 'true' : 'false', $mimes, $ordinaryChat ? 'true' : 'false', $witness], <<<'JS'
 const expected=__EXPECTED__;
 const imageOnly=__IMAGE_ONLY__;
 const mimeTypes=__MIME_TYPES__;
 const ordinaryChat=__ORDINARY_CHAT__;
-if(ordinaryChat&&[...document.querySelectorAll(COMPOSER)].filter(visible).length>1)return {ok:false,code:'CHATGPT_EDITOR_AMBIGUOUS',input_count:0,matched_count:0,names:[]};
+const upload=__UPLOAD__;
+if((ordinaryChat||upload.key)&&[...document.querySelectorAll(COMPOSER)].filter(visible).length>1)return {ok:false,code:'CHATGPT_EDITOR_AMBIGUOUS',input_count:0,matched_count:0,names:[]};
 const composer=visibleOne(COMPOSER);if(!composer)return {ok:false,code:'CHATGPT_EDITOR_MISSING',input_count:0,matched_count:0,names:[]};
 const form=composer.closest('form');if(!form)return {ok:false,code:'CHATGPT_EDITOR_FORM_MISSING',input_count:0,matched_count:0,names:[]};
 const selectors=imageOnly
@@ -1211,12 +1217,11 @@ if(!inputSelector&&eligible.length===1){
 }
 if(!inputSelector)inputCount=Math.max(inputCount,eligible.length);
 const norm=value=>String(value||'').replace(/\s+/g,' ').trim();
-// Saved chats may rename a previously uploaded image with a numbered suffix.
+// ChatGPT can rename previously uploaded images in either chat mode.
 // Only accept that alias for our content-hashed image basenames, in this owned
 // composer; unrelated names, extensions and duplicate cards remain invalid.
 const expectedName=name=>{
     if(expected.includes(name))return name;
-    if(!ordinaryChat)return null;
     const renamed=/^(codex-input-image-[a-f0-9]{16}) ?\([1-9][0-9]{0,5}\)(\.(?:png|jpg|gif|webp))$/.exec(name);
     const original=renamed?renamed[1]+renamed[2]:null;
     return original&&expected.includes(original)?original:null;
@@ -1228,31 +1233,89 @@ const accessibleName=el=>{
     const title=norm(el.getAttribute('title'));if(title)return title;
     return norm(el.textContent);
 };
-const groups=[...form.querySelectorAll('[role="group"]')].filter(visible);
-// Current ChatGPT uploads use named cards rather than groups. For image-only
-// turns require a decoded preview; file cards may have no image element.
-// In either case the card must belong to the composer attachment tray.
-const attachmentTray=form.querySelector('[data-composer-attachments]');
-const attachmentCards=attachmentTray?[...attachmentTray.querySelectorAll('[role="button"][aria-label]')].filter(visible).filter(row=>{
-    const name=norm(row.getAttribute('aria-label'));
-    if(!expectedName(name))return false;
-    if(!imageOnly)return true;
-    return [...row.querySelectorAll('img[alt]')].some(img=>norm(img.getAttribute('alt'))===name&&img.complete&&img.naturalWidth>0);
+const traySelector='[data-composer-attachments],[data-testid="composer-attachments"],[data-testid="composer-attachment-list"]';
+const trays=[...form.querySelectorAll(traySelector)].filter(el=>!el.parentElement?.closest(traySelector)
+    && !el.closest('[hidden],[aria-hidden="true"],[inert]'));
+const tray=trays.length===1?trays[0]:null;
+const groups=[...form.querySelectorAll('[role="group"]')].filter(visible).filter(row=>!tray?.contains(row));
+const localPreviews=upload.key?[...form.querySelectorAll('img[src^="blob:"],img[src^="data:image/"]')]:[];
+const previews=[...new Set([...trays.flatMap(row=>[...row.querySelectorAll('img')]),...localPreviews])]
+    .filter(img=>visible(img)&&!composer.contains(img));
+const decoded=img=>img.complete&&img.naturalWidth>0;
+const cardSelector='[role="button"],button,[role="group"],[data-filename],[data-file-name]';
+const candidates=tray?[...tray.querySelectorAll(cardSelector)].filter(visible):[];
+const previewCard=img=>{
+    const card=img.closest(cardSelector);
+    return card&&form.contains(card)&&!composer.contains(card)?card:null;
+};
+const previewCards=previews.map(previewCard);
+const namedCards=imageOnly&&tray?previews.filter(img=>tray.contains(img)&&decoded(img)).map(img=>{
+    const card=previewCard(img);
+    const values=[img.getAttribute('alt'),img.getAttribute('title')];
+    if(card&&tray.contains(card))values.push(accessibleName(card),card.getAttribute('title'),card.getAttribute('data-filename'),card.getAttribute('data-file-name'));
+    return [...new Set(values.map(norm).map(expectedName).filter(Boolean))];
 }):[];
-const proofs=[...groups,...attachmentCards];
-const names=proofs.map(accessibleName).filter(Boolean);
-const provedNames=names.map(expectedName);
+const names=[...groups,...candidates].map(accessibleName).filter(Boolean);
+const provedNames=[...groups.map(accessibleName).map(expectedName),
+    ...(imageOnly?namedCards.filter(proofs=>proofs.length===1).map(proofs=>proofs[0]):candidates.map(accessibleName).map(expectedName))];
 const counts=expected.map(name=>provedNames.filter(actual=>actual===name).length);
 const matched=counts.filter(count=>count===1).length;
-const duplicate=counts.some(count=>count>1);
-const pending=proofs.filter(row=>expectedName(accessibleName(row))).some(row=>
-    [...row.querySelectorAll('[aria-busy="true"],[role="progressbar"],[class*="animate-spin"]')].some(visible))
-    ||!!attachmentTray&&[...attachmentTray.querySelectorAll('[aria-busy="true"],[role="progressbar"],[class*="animate-spin"]')].some(visible);
-const uploadError=!!attachmentTray&&[...attachmentTray.querySelectorAll('[role="alert"],[aria-invalid="true"],[data-upload-error="true"]')].some(visible);
+const duplicate=counts.some(count=>count>1)||namedCards.some(proofs=>proofs.length>1);
+const busySelector='[aria-busy="true"],[role="progressbar"],progress,[class*="animate-spin"]';
+const errorSelector='[role="alert"],[aria-invalid="true"],[data-upload-error="true"]';
+const hasState=(row,selector)=>row.matches(selector)&&visible(row)||[...row.querySelectorAll(selector)].some(visible);
+const uploadRoots=trays.length?trays:[...new Set(previewCards.filter(Boolean))];
+const pending=[...uploadRoots,...groups.filter(row=>expectedName(accessibleName(row)))].some(row=>hasState(row,busySelector));
+const uploadError=uploadRoots.some(row=>hasState(row,errorSelector));
+const present=Math.max(previews.length,candidates.filter(row=>expectedName(accessibleName(row))).length,matched);
+const selectedFiles=ownedInputs.some(input=>(input.files?.length??0)>0);
+
+// A changed preview layout can omit every filename. Allow that layout only after
+// our exact native file selection into this same, previously empty composer.
+const selectionSlot='__rcmakerAttachmentSelection';
+const current=globalThis[selectionSlot];
+const sameSelection=!!upload.key&&current?.key===upload.key&&current.form===form
+    && expected.length===current.names.length&&expected.every((name,index)=>name===current.names[index]);
+const received=sameSelection&&current.received===true;
+let armed=sameSelection&&!current.received;
+if(imageOnly&&upload.key&&Array.isArray(upload.byte_sizes)&&upload.byte_sizes.length===expected.length
+    && upload.byte_sizes.every(size=>Number.isInteger(size)&&size>0)&&inputSelector&&present===0
+    && trays.length<=1&&!pending&&!uploadError&&!selectedFiles&&!received){
+    const input=document.querySelectorAll(inputSelector)[0];
+    if(input?.form===form&&(!armed||current.input!==input)){
+        current?.release();
+        const selection={key:upload.key,form,input,names:expected,received:false};
+        const inputChanged=event=>{
+            if(!event.isTrusted||event.target?.form!==form||event.target?.type!=='file')return;
+            const files=[...event.target.files];
+            selection.received=event.target===input&&files.length===expected.length&&files.every((file,index)=>
+                file.name===expected[index]&&file.size===upload.byte_sizes[index]);
+        };
+        const otherFiles=event=>{
+            if(form.contains(event.target)&&(event.dataTransfer?.files.length||event.clipboardData?.files.length))selection.received=false;
+        };
+        selection.release=()=>{
+            document.removeEventListener('change',inputChanged,true);
+            document.removeEventListener('drop',otherFiles,true);
+            document.removeEventListener('paste',otherFiles,true);
+        };
+        document.addEventListener('change',inputChanged,true);
+        document.addEventListener('drop',otherFiles,true);
+        document.addEventListener('paste',otherFiles,true);
+        globalThis[selectionSlot]=selection;
+        armed=true;
+    }
+}
+const sources=new Set(previews.map(img=>img.currentSrc||img.getAttribute('src')).filter(Boolean));
+const ownedPreviews=tray?previews.every(img=>tray.contains(img)):previewCards.every(Boolean)&&new Set(previewCards).size===previews.length;
+const batchReady=imageOnly&&received&&ownedPreviews&&previews.length===expected.length&&sources.size===expected.length&&previews.every(decoded);
 const alerts=[...document.querySelectorAll('[role="alert"]')].filter(visible).map(el=>norm(el.innerText||el.textContent)).filter(Boolean).slice(-5);
-return {ok:matched===expected.length&&!duplicate&&!pending&&!uploadError,input_count:inputCount,input_selector:inputSelector,
+return {ok:(matched===expected.length||batchReady)&&trays.length<=1&&!duplicate&&!pending&&!uploadError&&(!imageOnly||previews.length<=expected.length),
+    input_count:inputCount,input_selector:inputSelector,
     owned_input_count:ownedInputs.length,compatible_input_count:eligible.length,
-    matched_count:matched,expected_count:expected.length,duplicate,upload_pending:pending,upload_error:uploadError,names:names.slice(-20),alerts};
+    matched_count:matched,expected_count:expected.length,preview_count:previews.length,present_count:present,
+    native_input_observed:received,image_upload_armed:armed,input_has_files:selectedFiles,
+    duplicate,upload_pending:pending,upload_error:uploadError,names:names.slice(-20),alerts};
 JS));
     }
 

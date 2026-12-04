@@ -606,6 +606,20 @@ final class TaskPageRetirement
         if (!in_array($mode, ['regular', 'temporary'], true) || empty($snapshot['transaction_hashes'])
             || empty($snapshot['source_response_id']) || !self::owns($snapshot)) return null;
         $db = SDB(null, 'medoo', 'sqlite');
+        if (!empty($snapshot['origin_surface_id'])) {
+            // The live response may already be reserved on a new document. Its repair
+            // witnessed the old transaction before resetting the active stage counters.
+            $repair = $db->table('gateway_task_events')->where('task_id', $snapshot['task_id'])
+                ->where('response_id', $snapshot['source_response_id'])->where('surface_id', $snapshot['origin_surface_id'])
+                ->where('event_type', 'unsent_surface_rebuilt')->order([['id','DESC']])->limit(1)->find('turn_id,data_json');
+            $proof = is_array($repair) ? json_decode((string) $repair['data_json'], true) : null;
+            if (($proof['cause'] ?? null) === 'CHATGPT_SURFACE_MISSING' && ($proof['inert_stage_only'] ?? false) === true
+                && ($proof['final_commit_sent'] ?? null) === false && !empty($repair['turn_id'])
+                && ($proof['retired_surface_id'] ?? null) === $snapshot['surface_id']
+                && in_array(hash('sha256', (string) ($proof['discarded_transaction'] ?? '')), $snapshot['transaction_hashes'], true)) {
+                return ['turn_id'=>$repair['turn_id'], 'reason'=>'replaced_inert_staging_page_absent'];
+            }
+        }
         $job = $db->table('gateway_response_jobs')->where('id', $snapshot['source_response_id'])->find(
             'id,task_id,surface_id,status,operation_kind,durable_turn_id,mcp_binding_id,submit_intent_at,accepted_at,output_started,output_text');
         if (!is_array($job) || $job['task_id'] !== $snapshot['task_id'] || $job['operation_kind'] !== 'response'
@@ -651,16 +665,28 @@ final class TaskPageRetirement
             throw new GatewayError('storage_unavailable', 'Staged page provenance could not be read.', 503);
         }
         if ((int)$pageJobs !== 1 || (int)$accepted !== (int)$stages || (int)$unconfirmedRepairs !== 0) return null;
-        if ($mode === 'regular') {
-            $empty = $db->table('gateway_task_events')->where('task_id', $job['task_id'])->where('response_id', $job['id'])
-                ->where('surface_id', $job['surface_id'])->where('turn_id', $turn['id'])
-                ->where('event_type', 'initial_regular_chat_empty_observed')->find('data_json');
-            $data = is_array($empty) ? json_decode($empty['data_json'], true) : null;
-            if (($data['generation_id'] ?? null) !== $turn['generation_id']
-                || ($data['document_nonce_sha256'] ?? null) !== hash('sha256', $snapshot['document_nonce'])) return null;
-        }
+        if ($mode === 'regular' && !self::initialRegularStageOriginUnlocked($job, $turn, $snapshot['document_nonce'])) return null;
         if ($hasActivity && !self::stagingOnlyInheritedClosedReceipts($snapshot, $job, $turn, $binding, (int)$calls, (int)$activities)) return null;
         return ['turn_id'=>$turn['id'], 'reason'=>'staging_without_executable_commit'];
+    }
+
+    /**
+     * Confirm a new ordinary staging chat was observed empty before its first stage.
+     * @param array $job The exact source response.
+     * @param array $turn Its owned durable turn.
+     * @param string $documentNonce The document that staged the context.
+     * @return bool Whether the initial empty-page proof matches this generation and document.
+     * @throws GatewayError If the staging provenance cannot be read.
+     */
+    public static function initialRegularStageOriginUnlocked(array $job, array $turn, string $documentNonce): bool
+    {
+        $empty = SDB(null, 'medoo', 'sqlite')->table('gateway_task_events')->where('task_id', $job['task_id'])
+            ->where('response_id', $job['id'])->where('surface_id', $job['surface_id'])->where('turn_id', $turn['id'])
+            ->where('event_type', 'initial_regular_chat_empty_observed')->where('data_json', self::encode([
+                'generation_id'=>(string) $turn['generation_id'], 'document_nonce_sha256'=>hash('sha256', $documentNonce),
+            ]))->find('id');
+        if ($empty === false) throw new GatewayError('storage_unavailable', 'Staged page provenance could not be read.', 503);
+        return is_array($empty);
     }
 
     /**
