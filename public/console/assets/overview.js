@@ -474,7 +474,20 @@
     /** Enqueue once, with a command-specific UI wait and optional polling cadence; other callers keep the existing default. */
     async function browserCommand(path, body, timeoutMs, pollIntervalMs = 100, onProgress = null) {
         const login = path === '/api/browser/login';
-        const queued = await Gateway.request(path, body || {});
+        const loginDeadline = login ? Date.now() + timeoutMs : 0;
+        let queued;
+        for (;;) {
+            try {
+                queued = await Gateway.request(path, body || {});
+                break;
+            } catch (error) {
+                // Login marks STORAGE_BUSY only before admission. An unconfirmed reply may have queued it.
+                if (!login || error.code !== 'STORAGE_BUSY' || error.resultUnconfirmed || Date.now() >= loginDeadline) throw error;
+                await sleep(Math.min(500, loginDeadline - Date.now()));
+                if (Date.now() >= loginDeadline) throw error;
+            }
+        }
+        if (login) timeoutMs = Math.max(0, loginDeadline - Date.now());
         if (path === '/api/browser/profile/reset' && queued?.id && Gateway.notifyStateChange) Gateway.notifyStateChange('profile-reset-started');
         if (queued && queued.id) {
             if (path === '/api/browser/install') {

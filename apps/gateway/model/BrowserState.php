@@ -80,6 +80,46 @@ final class BrowserState
         self::write(['worker_heartbeat' => time()]);
     }
 
+    /**
+     * Reuse the setup browser or reserve its login operation and auto-start state together.
+     * @param int $revision Validated network revision for a new launch.
+     * @param bool $reuseReady Whether to keep an already ready setup page.
+     * @param callable():string $loginUrl Validated destination for the manual setup tab.
+     * @return array{id?:int|null,status:string} Durable command or observed browser state.
+     * @throws GatewayError STORAGE_BUSY if the request has not reserved a command or changed auto-start.
+     */
+    public static function requestLogin(int $revision, bool $reuseReady, callable $loginUrl): array
+    {
+        if ($reuseReady && self::state()['status'] === 'ready' && !self::profileResetPending()) {
+            return ['status' => 'ready'];
+        }
+        return Schema::transaction(static function () use ($revision, $reuseReady, $loginUrl): array {
+            if (self::profileResetPending()) {
+                throw new GatewayError('BROWSER_PROFILE_RESET_PENDING', '浏览器资料正在清空，请等待操作结束。', 409);
+            }
+            $state = self::state();
+            if ($state['status'] === 'ready') {
+                if ($reuseReady) return ['status' => 'ready'];
+                // Explicit login may navigate only the manual setup tab.
+                $result = ['id' => self::enqueueUnlocked('navigate', ['url' => $loginUrl()], true), 'status' => 'queued'];
+            } elseif ($state['status'] === 'starting') {
+                $pending = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_commands')->where('action', 'start')
+                    ->where('status', 'IN', ['queued', 'running'])->order([['id', 'ASC']])->find('id');
+                if ($pending === false) {
+                    throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器启动状态暂不可读取。', 503);
+                }
+                $result = ['id' => is_array($pending) ? (int) $pending['id'] : null, 'status' => 'starting'];
+            } elseif ($state['status'] === 'stopped') {
+                $id = self::enqueueUnlocked('start', ['revision' => $revision, 'browser' => 'bundled'], false);
+                $result = ['id' => $id, 'status' => 'queued'];
+            } else {
+                throw new GatewayError('BROWSER_RESTART_REQUIRED', '浏览器状态需要恢复，请重试登录检查。', 409);
+            }
+            if ((int) $state['auto_start'] !== 1) self::write(['auto_start' => 1]);
+            return $result;
+        }, waitForWriter: false);
+    }
+
     /** Enqueue an immutable command; concurrent connector checks reuse the same runtime's active check.
      * @return int New or matching active command ID. @throws GatewayError On unavailable browser state.
      */
@@ -362,6 +402,7 @@ final class BrowserState
      * unrelated console-tab or browser-generation change must not strand an unsent response.
      * Empty ticks use a read-only preflight; any candidate is reselected and fenced inside the
      * original writer transaction. An enqueue racing an empty sample is picked up next tick.
+     * A busy writer leaves all commands queued so the browser can continue observing pages.
      * @param list<int> $deferredIds Commands temporarily awaiting a prerequisite on this worker.
      * @return array|null Claimed command, or null when no command is ready.
      * @throws GatewayError When durable queue state cannot be read or updated.
@@ -378,7 +419,7 @@ final class BrowserState
         }
         if ($candidate === null) return null;
         $rejected = null;
-        $claimedCommand = Schema::transaction(function () use (&$rejected, $queued): ?array {
+        $claim = function () use (&$rejected, $queued): ?array {
             $db = SDB(null, 'medoo', 'sqlite');
             $state = self::state();
             if ((int) ($state['profile_reset_required'] ?? 0) === 1) {
@@ -442,7 +483,13 @@ final class BrowserState
             }
             $row['payload'] = json_decode($row['payload_json'], true, 32, JSON_THROW_ON_ERROR);
             return $row;
-        });
+        };
+        try {
+            $claimedCommand = Schema::transaction($claim, waitForWriter: false);
+        } catch (GatewayError $error) {
+            if ($error->errorCode === 'STORAGE_BUSY') return null;
+            throw $error;
+        }
         // ResponseJob owns its own transactions; do not nest BEGIN IMMEDIATE. If this process
         // exits here, recoverInterrupted rechecks the still-bound unsent task on the next boot.
         if (is_array($rejected)) self::rejectQueuedResponse($rejected['command'], $rejected['code'], $rejected['message']);

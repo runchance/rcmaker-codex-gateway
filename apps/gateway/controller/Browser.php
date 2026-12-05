@@ -144,37 +144,10 @@ final class Browser
                 throw new GatewayError('INVALID_BROWSER_START', '请选择有效的网络配置。');
             }
             NetworkSettings::revision($revision);
-            if (BrowserState::profileResetPending()) {
-                throw new GatewayError('BROWSER_PROFILE_RESET_PENDING', '浏览器资料正在清空，请等待操作结束。', 409);
-            }
-            $state = BrowserState::state();
-            if ($state['status'] === 'ready') {
-                if ($reuseReady) return ['status' => 'ready'];
-                BrowserState::setAutoStart(true);
-                // A running private browser may be on Google or the connector settings page.
-                // Explicit login means navigate its manual setup tab, never a task-owned target.
+            return BrowserState::requestLogin($revision, $reuseReady, function (): string {
                 $targets = (array) Config::get('gateway', 'probe_targets');
-                $url = $this->url($targets['model_site']['url'] ?? 'https://chatgpt.com/');
-                return ['id'=>BrowserState::enqueue('navigate', ['url'=>$url], true), 'status'=>'queued'];
-            }
-            if ($state['status'] === 'starting') {
-                BrowserState::setAutoStart(true);
-                $pending = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_commands')->where('action', 'start')
-                    ->where('status', 'IN', ['queued', 'running'])->order([['id', 'ASC']])->find('id');
-                if ($pending === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器启动状态暂不可读取。', 503);
-                // Return the real launch ID; a reattached worker can instead be observed by
-                // the console's read-only readiness wait. Neither path launches another Chrome.
-                return ['id'=>is_array($pending) ? (int) $pending['id'] : null, 'status'=>'starting'];
-            }
-            if ($state['status'] !== 'stopped') {
-                throw new GatewayError('BROWSER_RESTART_REQUIRED', '浏览器状态需要恢复，请重试登录检查。', 409);
-            }
-            $id = BrowserState::enqueue('start', [
-                'revision' => $revision,
-                'browser' => 'bundled',
-            ], false);
-            BrowserState::setAutoStart(true);
-            return ['id' => $id, 'status' => 'queued'];
+                return $this->url($targets['model_site']['url'] ?? 'https://chatgpt.com/');
+            });
         }, 202);
     }
 

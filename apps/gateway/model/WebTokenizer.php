@@ -28,13 +28,20 @@ REGEX;
         foreach ($matches[0] as $piece) {
             if (isset(self::$ranks[$piece])) { $count++; continue; }
             if (isset(self::$cache[$piece])) { $count += self::$cache[$piece]; continue; }
+            $bytes = strlen($piece);
             // Extremely long unbroken records use a conservative bound, avoiding quadratic work
             // in the API event loop. Normal text is exact o200k_base; the budget reports this bound.
-            if (strlen($piece) > 2048) {
-                if (!$boundedLongAtoms) { $count += strlen($piece); continue; }
+            if ($bytes > 2048) {
+                if (!$boundedLongAtoms) { $count += $bytes; continue; }
                 // Use bounded BPE without sending an unbroken multi-MB
                 // atom into a quadratic scan. Lost cross-chunk merges only overcount.
                 foreach (mb_str_split($piece, 4096, 'UTF-8') as $chunk) $count += self::boundedPiece($chunk);
+                continue;
+            }
+            // An intact piece keeps exactly the same merges under the priority queue. Large
+            // records below the legacy cutoff can otherwise hold the reservation writer for seconds.
+            if ($bytes > 256) {
+                $count += self::boundedPiece($piece);
                 continue;
             }
             $pieces = str_split($piece);
@@ -49,7 +56,7 @@ REGEX;
             }
             $size = count($pieces); $count += $size;
             if (count(self::$cache) >= 4096) self::$cache = [];
-            if (strlen($piece) <= 256) self::$cache[$piece] = $size;
+            self::$cache[$piece] = $size;
         }
         return $count;
     }

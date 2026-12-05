@@ -250,13 +250,14 @@ final class BrowserRuntime
         }
         $heartbeatNow = microtime(true);
         if ($heartbeatNow - $this->lastHeartbeat >= 1.0) {
-            // A transient writer conflict must not abort page/control work. Start the retry
-            // cooldown after the attempt finishes: SQLite's busy wait can itself exceed 1s.
+            // Heartbeats are repeatable. A competing writer must not stall the CDP event loop.
             $this->lastHeartbeat = $heartbeatNow;
             try {
-                BrowserState::heartbeat();
+                Schema::transaction(static fn() => BrowserState::heartbeat(), waitForWriter: false);
             } catch (\Throwable $failure) {
-                $this->recordLoopFailure('heartbeat', $failure);
+                if (!$failure instanceof GatewayError || $failure->errorCode !== 'STORAGE_BUSY') {
+                    $this->recordLoopFailure('heartbeat', $failure);
+                }
             } finally {
                 $this->lastHeartbeat = microtime(true);
             }
@@ -3309,7 +3310,7 @@ JS;
                         ...($authenticated ? ['setup_completed' => 1] : []),
                     ]);
                     return true;
-                });
+                }, waitForWriter: false);
                 if (!$accepted) return;
                 if (!empty($value['on_chatgpt']) && empty($value['login_required']) && !empty($value['editor_ready'])) {
                     if (!$this->commandBusy) {
