@@ -12,7 +12,7 @@
     let codexPreview = null, codexStatus = null, codexUiRevision = 0;
     const wizardMode = /(?:^|[?&])setup=1(?:&|$)/.test(window.location?.search || '');
     const wizardSteps = ['network', 'runtime', 'account', 'tunnel', 'connector', 'codex'];
-    let wizardStep = null, wizardReview = false, wizardCompleted = false;
+    let wizardStep = null, wizardReview = false, wizardCompleted = false, wizardLoginPending = false;
     let refreshSequence = 0, overviewTimer = null, autoConnectorAttempt = null;
     let networkEditRevision = 0;
     // A model probe may wait up to 180 seconds in the existing browser queue,
@@ -24,6 +24,7 @@
     const LOGIN_PAGE_WAIT_MS = 300000;
     // After returning from Chrome, switch to guidance if confirmation is slow. Polling continues.
     const NATIVE_SIGN_IN_FEEDBACK_MS = 60000;
+    const preparationActive = operation => ['queued', 'running'].includes(operation?.status);
 
     /** Saved server evidence defines resumable setup; no local completion flag grants readiness. */
     function setupState(state, codex) {
@@ -50,6 +51,7 @@
     function showWizardStep(step) {
         if (!wizardMode || wizardStep === step) return;
         stopScreenshotLoop();
+        wizardLoginPending = step === 'account' && wizardStep === 'runtime' && !wizardReview;
         wizardStep = step;
         activeLayer = ['tunnel', 'connector', 'codex'].includes(step) ? 'tools' : step;
         for (const name of ['network', 'runtime', 'account', 'tools']) {
@@ -61,7 +63,9 @@
         document.querySelectorAll('[data-tool-step]').forEach(panel => { panel.hidden = panel.dataset.toolStep !== step; });
         byId('tools-surface-panel').hidden = true;
         if (step === 'network') prepareNetworkFields();
-        if (step === 'account' && snapshot?.accountReady) renderAccountProgress(snapshot);
+        if (step === 'account' && !renderAccountProgress(snapshot) && snapshot?.accountStatus === 'login_required') {
+            progress('account-progress', I18n.t('页面已打开，请在下方完成登录。'));
+        }
         if (['tunnel', 'connector'].includes(step) && snapshot) fillToolFields();
         if (step === 'account' || step === 'connector') startScreenshotLoop();
         byId('wizard-title').textContent = I18n.t('开始使用');
@@ -89,6 +93,12 @@
         byId('wizard-status').textContent = I18n.t(status.ready ? '设置已保存。' : '进度自动保存，可在重启后继续。');
         byId('codex-restart-notice').hidden = true;
         notifySetup('gateway-setup-state', {ready: status.ready, step: wizardStep});
+        if (allowTransition && wizardLoginPending && !busy && state?.networkTested && state.runtimeReady
+            && state.browser.worker_ready && (!Gateway.isPageActive || Gateway.isPageActive())) {
+            wizardLoginPending = false;
+            if (!state.accountReady && !state.browser.profile_reset_required && !state.browser.last_error
+                && ['stopped', 'starting'].includes(state.browser.status)) startLogin(true);
+        }
     }
 
     /** After an existing installation signs in again, check its saved connector once, never in a loop. */
@@ -322,12 +332,10 @@
         byId('network-detail').textContent = state.networkTested ? Gateway.describe(network.saved) : I18n.t('选择直连或 HTTP 代理。');
         byId('use-direct').hidden = state.networkTested; byId('open-network').textContent = state.networkTested ? I18n.t('修改网络') : I18n.t('设置网络');
         badge('runtime-status', state.runtimeReady ? I18n.t('已完成') : (state.networkTested ? I18n.t('待准备') : I18n.t('等待网络')), state.runtimeReady ? 'good' : (state.networkTested ? 'pending' : ''));
-        const preparingComponent = ['queued', 'running'].includes(tunnel.preparation?.status);
-        byId('runtime-detail').textContent = preparingComponent ? I18n.t('工具连接组件正在后台准备，刷新页面或重新打开后仍可继续查看进度。')
+        const preparingComponent = preparationActive(state.browser.setup?.runtime?.preparation) || preparationActive(tunnel.preparation);
+        byId('runtime-detail').textContent = preparingComponent ? I18n.t('正在准备运行组件…')
             : (state.runtimeReady ? I18n.t('组件已安装。') : (state.networkTested ? I18n.t('准备浏览器与工具连接组件。') : I18n.t('请先连接网络。')));
-        if (!busy && preparingComponent) progress('runtime-progress', I18n.t('工具连接组件正在后台准备，刷新页面或重新打开后仍可继续查看进度。'));
-        else if (!busy && tunnel.preparation?.status === 'failed') progress('runtime-progress', I18n.error(tunnel.preparation.result?.message || I18n.t('工具连接组件准备失败，请查看运行诊断。'), tunnel.preparation.result?.code), 'warning');
-        else if (!busy && state.runtimeReady && tunnel.preparation?.status === 'succeeded') progress('runtime-progress', I18n.t('运行组件已准备完成。'));
+        if (!busy) renderRuntimePreparation(state);
         byId('open-runtime').textContent = state.runtimeReady ? I18n.t('查看组件') : I18n.t('准备运行组件');
         if (!labelsOnly) byId('open-runtime').disabled = !state.networkTested;
         badge('account-status', profileResetRequired ? I18n.t('清理未完成') : (state.modelReady ? I18n.t('已完成') : (state.accountReady ? I18n.t('检查连接') : (accountChecking ? I18n.t('正在检查') : (state.runtimeReady ? I18n.t('需要登录') : I18n.t('等待'))))), !profileResetRequired && state.modelReady ? 'good' : (state.runtimeReady ? 'pending' : ''));
@@ -440,7 +448,7 @@
     }
 
     /** Observe the same queued command; its backend failure is authoritative, and polling never resubmits it. */
-    async function waitBrowserCommand(id, timeoutMs, pollIntervalMs = 100) {
+    async function waitBrowserCommand(id, timeoutMs, pollIntervalMs = 100, onProgress = null) {
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
             let row;
@@ -456,6 +464,7 @@
                 error.code = row.result?.code;
                 throw error;
             }
+            onProgress?.(row);
             await sleep(pollIntervalMs);
         }
         const error = new Error(I18n.t('操作等待超时，请稍后重试。'));
@@ -463,7 +472,7 @@
         throw error;
     }
     /** Enqueue once, with a command-specific UI wait and optional polling cadence; other callers keep the existing default. */
-    async function browserCommand(path, body, timeoutMs, pollIntervalMs = 100) {
+    async function browserCommand(path, body, timeoutMs, pollIntervalMs = 100, onProgress = null) {
         const login = path === '/api/browser/login';
         const queued = await Gateway.request(path, body || {});
         if (path === '/api/browser/profile/reset' && queued?.id && Gateway.notifyStateChange) Gateway.notifyStateChange('profile-reset-started');
@@ -471,12 +480,10 @@
             if (path === '/api/browser/install') {
                 // Installation includes a large download. Follow its backend budget rather than
                 // announcing failure at ten minutes while the same command is still downloading.
-                const seconds = Number(queued.wait_timeout_seconds);
-                timeoutMs = Math.max(timeoutMs, Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400
-                    ? seconds * 1000 : 20 * 60 * 1000);
+                timeoutMs = Math.max(timeoutMs, preparationWaitMs(queued, 20 * 60 * 1000));
                 pollIntervalMs = Math.max(pollIntervalMs, 500);
             }
-            return waitBrowserCommand(queued.id, timeoutMs, pollIntervalMs);
+            return waitBrowserCommand(queued.id, timeoutMs, pollIntervalMs, onProgress);
         }
         if (login && queued?.status === 'starting') {
             // A worker reattachment may have no live start command. Observe it without issuing
@@ -569,15 +576,75 @@
         } catch (e) { progress('network-progress', e.message, 'warning'); await refresh(); }
         finally { busy = false; loading(button, false); }
     }
+    /** Show the worker's stage and a percentage only when the transfer size is known. */
+    function renderRuntimeComponent(component, installed, operation) {
+        const stages = {
+            detecting: '正在检查组件…',
+            locking: '等待安装锁…',
+            fetching_manifest: '正在获取下载信息…',
+            downloading: '正在下载…',
+            extracting: '正在解压…',
+            validating: '正在校验…',
+            installing: '正在安装…',
+            installed: '正在完成安装…',
+        };
+        const active = preparationActive(operation);
+        const facts = operation?.progress;
+        const status = operation?.status;
+        let label = '等待准备';
+        if (status === 'queued') label = '等待后台开始…';
+        else if (status === 'running') label = stages[facts?.stage] || '正在准备…';
+        else if (status === 'failed') label = '准备失败';
+        else if (installed || status === 'succeeded') label = '已完成';
+        const text = byId('runtime-' + component + '-stage');
+        const message = I18n.t(label);
+        if (text.textContent !== message) text.textContent = message;
+        const percent = active && facts?.stage === 'downloading' && Number.isFinite(facts.percent) ? facts.percent : null;
+        const meter = byId('runtime-' + component + '-meter');
+        const amount = byId('runtime-' + component + '-percent');
+        amount.hidden = percent === null;
+        const percentage = percent === null ? '' : percent + '%';
+        if (amount.textContent !== percentage) amount.textContent = percentage;
+        if (percent === null) meter.removeAttribute('value');
+        else meter.value = percent;
+        meter.hidden = !active;
+    }
+
+    function runtimeNotice(message) {
+        byId('runtime-progress').hidden = !message;
+        if (message) progress('runtime-progress', message, 'warning');
+    }
+
+    /** Restore both component rows from normal status polling after reopening the console. */
+    function renderRuntimePreparation(state) {
+        const chrome = state?.browser?.setup?.runtime;
+        const tunnel = state?.settings?.tunnel;
+        const preparing = preparationActive(chrome?.preparation) || preparationActive(tunnel?.preparation);
+        renderRuntimeComponent('chrome', chrome?.installed, chrome?.preparation);
+        renderRuntimeComponent('tunnel', tunnel?.binary_installed, tunnel?.preparation);
+        if (tunnel?.preparation?.status === 'failed') {
+            const failure = tunnel.preparation.result;
+            runtimeNotice(I18n.error(failure?.message || I18n.t('工具连接组件准备失败，请查看运行诊断。'), failure?.code));
+        } else if (preparing || state?.runtimeReady) runtimeNotice('');
+        const button = byId('runtime-confirm');
+        button.disabled = !state?.networkTested || (state.runtimeReady && tunnel?.preparation?.status !== 'failed');
+        button.textContent = I18n.t(preparing ? '继续准备' : '开始准备');
+    }
+
+    function preparationWaitMs(operation, fallback) {
+        const seconds = Number(operation?.wait_timeout_seconds);
+        return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds * 1000 : fallback;
+    }
+
     /** Observe one durable component preparation; slow/uncertain reads never enqueue it again. */
     async function prepareTunnelComponent(existing) {
         let operation = existing;
-        if (!operation || !['queued', 'running'].includes(operation.status)) {
+        if (!preparationActive(operation)) {
             try {
                 operation = await Gateway.request('/api/settings/tunnel/prepare', {});
             } catch (error) {
                 if (!error.resultUnconfirmed) throw error;
-                const current = await Gateway.request('/api/settings/tunnel');
+                const current = (await Gateway.request('/api/settings')).tunnel;
                 if (!current.preparation?.id || (current.preparation.id === existing?.id
                     && !['queued', 'running'].includes(current.preparation.status))) throw error;
                 operation = current.preparation;
@@ -585,23 +652,24 @@
         }
         // Compatibility with an older running backend: its synchronous reply is already settled.
         if (!operation?.id) return operation;
-        const seconds = Number(operation.wait_timeout_seconds);
-        const deadline = Date.now() + (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds * 1000 : 45 * 60 * 1000);
+        renderRuntimeComponent('tunnel', false, operation);
+        const deadline = Date.now() + preparationWaitMs(operation, 45 * 60 * 1000);
         while (Date.now() < deadline) {
             let current;
-            try { current = await Gateway.request('/api/settings/tunnel'); }
+            try { current = (await Gateway.request('/api/settings')).tunnel; }
             catch (error) {
                 if (!error.resultUnconfirmed) throw error;
                 await sleep(1000);
                 continue;
             }
             const latest = current.preparation;
-            if (latest?.id) operation = latest;
+            if (latest?.id && latest.id !== operation.id) throw new Error(I18n.t('组件准备状态已变化，请刷新查看。'));
+            if (latest?.id === operation.id) operation = latest;
             if (operation.status === 'succeeded') return current;
             if (operation.status === 'failed') {
                 throw new Error(I18n.error(operation.result?.message || I18n.t('工具连接组件准备失败，请查看运行诊断。'), operation.result?.code));
             }
-            progress('runtime-progress', I18n.t('工具连接组件正在后台准备，刷新页面或重新打开后仍可继续查看进度。'));
+            renderRuntimeComponent('tunnel', false, operation);
             await sleep(1000);
         }
         const pending = new Error(I18n.t('组件仍在后台准备，请稍后查看进度；无需重复开始。'));
@@ -612,23 +680,49 @@
     /** Prepare missing components without holding an HTTP request through downloads. */
     async function prepareRuntime() {
         if (busy || !snapshot || !snapshot.networkTested) return;
-        const button = byId('runtime-confirm'); busy = true; loading(button, true, I18n.t('正在准备…'));
+        const button = byId('runtime-confirm');
+        button.dataset.label = button.textContent;
+        busy = true;
+        loading(button, true, I18n.t('正在准备…'));
+        runtimeNotice('');
+        let component = null;
         try {
             let state = await Gateway.prerequisites();
-            if (!(state.browser.setup && state.browser.setup.runtime && state.browser.setup.runtime.installed)) {
-                progress('runtime-progress', I18n.t('正在准备浏览器组件，首次运行可能需要一些时间…'));
-                await browserCommand('/api/browser/install', {revision: Number(state.network.saved.id)}, 600000);
+            if (!state.networkTested) return;
+            const chrome = state.browser.setup?.runtime;
+            if (!chrome?.installed || preparationActive(chrome.preparation)) {
+                component = 'chrome';
+                const running = chrome?.preparation;
+                const update = row => renderRuntimeComponent('chrome', false, {status: row.status, progress: row.result?.progress});
+                renderRuntimeComponent('chrome', false, running || {status: 'queued'});
+                if (preparationActive(running) && running.id) {
+                    await waitBrowserCommand(running.id, preparationWaitMs(running, 20 * 60 * 1000), 500, update);
+                } else {
+                    await browserCommand('/api/browser/install', {revision: Number(state.network.saved.id)}, 600000, 500, update);
+                }
             }
+            renderRuntimeComponent('chrome', true);
+            component = null;
             state = await Gateway.prerequisites();
+            if (!state.networkTested) return;
             const preparation = state.settings.tunnel?.preparation;
-            if (!(state.settings.tunnel && state.settings.tunnel.binary_installed)
-                || ['queued', 'running', 'failed'].includes(preparation?.status)) {
-                progress('runtime-progress', I18n.t('正在准备工具连接组件…'));
+            if (!state.settings.tunnel?.binary_installed || preparationActive(preparation) || preparation?.status === 'failed') {
+                component = 'tunnel';
+                renderRuntimeComponent('tunnel', false, preparationActive(preparation) ? preparation : {status: 'queued'});
                 await prepareTunnelComponent(preparation);
             }
-            progress('runtime-progress', I18n.t('运行组件已准备完成。')); await refresh();
-        } catch (e) { progress('runtime-progress', e.message, 'warning'); }
-        finally { busy = false; loading(button, false); }
+            renderRuntimeComponent('tunnel', true);
+            component = null;
+            await refresh();
+        } catch (error) {
+            const pending = ['BROWSER_COMMAND_WAIT_PENDING', 'TUNNEL_PREPARATION_PENDING'].includes(error.code);
+            if (component && !pending && !error.resultUnconfirmed) renderRuntimeComponent(component, false, {status: 'failed'});
+            runtimeNotice(pending ? I18n.t('组件仍在后台准备，请稍后查看进度；无需重复开始。') : error.message);
+        } finally {
+            busy = false;
+            loading(button, false);
+            if (snapshot?.runtimeReady && snapshot.settings.tunnel?.preparation?.status !== 'failed') button.disabled = true;
+        }
     }
 
     function surfacePrefix() {
@@ -672,8 +766,9 @@
         screenshotObjectUrl = null;
     }
     /** Provision a missing sandbox during an explicit login action and retry the same network revision once. */
-    async function openLoginPage(progressId) {
+    async function openLoginPage(progressId, reuseReady = false) {
         const body = {revision: Number(snapshot.network.saved.id)};
+        if (reuseReady) body.reuse_ready = true;
         const starting = '正在启动内置 Chrome 并加载 ChatGPT 登录页面…';
         progress(progressId, I18n.t(snapshot.browser.status === 'ready' ? '正在打开项目自己的 ChatGPT 登录页面…' : starting), '', true);
         try {
@@ -750,7 +845,7 @@
         finally { busy = false; loading(button, false); }
     }
 
-    async function startLogin() {
+    async function startLogin(reuseReady = false) {
         if (busy || accountResetPending || !snapshot || !snapshot.runtimeReady) return;
         if (snapshot.browser.profile_reset_required) {
             progress('account-progress', I18n.t('上次清空未完成，请先继续清空内置 Chrome 登录资料。'), 'warning');
@@ -759,9 +854,10 @@
         const button = byId('account-start'); busy = true; loading(button, true, I18n.t('正在打开…'));
         const nativeControls = [byId('account-native-open'), byId('account-native-hide')];
         nativeControls.forEach(control => { control.disabled = true; });
+        wizardLoginPending = false;
         nativeSignIn = null;
         try {
-            await openLoginPage('account-progress');
+            await openLoginPage('account-progress', reuseReady);
             progress('account-progress', I18n.t('页面已打开，请在下方完成登录。')); await refreshScreenshot(); await refresh();
         } catch (e) { progress('account-progress', e.message, 'warning'); }
         finally {
@@ -1021,9 +1117,7 @@
     });
     byId('network-confirm').addEventListener('click', saveAndTestNetwork);
     byId('open-runtime').addEventListener('click', () => {
-        progress('runtime-progress', ['queued', 'running'].includes(snapshot?.settings?.tunnel?.preparation?.status)
-            ? I18n.t('工具连接组件正在后台准备，刷新页面或重新打开后仍可继续查看进度。')
-            : (snapshot && snapshot.runtimeReady ? I18n.t('运行组件已经准备完成。') : I18n.t('等待开始。')));
+        if (!busy) renderRuntimePreparation(snapshot);
         openLayer('runtime', I18n.t('准备运行组件'), false);
     });
     byId('runtime-confirm').addEventListener('click', prepareRuntime);
@@ -1031,7 +1125,7 @@
         if (!renderAccountProgress(snapshot)) progress('account-progress', I18n.t('点击“打开登录页面”开始。'));
         openLayer('account', I18n.t('登录 ChatGPT'), true);
     });
-    byId('account-start').addEventListener('click', startLogin);
+    byId('account-start').addEventListener('click', () => startLogin());
     byId('account-native-open').addEventListener('click', () => nativeBrowser('show', 'account'));
     byId('account-native-hide').addEventListener('click', () => nativeBrowser('hide', 'account'));
     byId('account-reload').addEventListener('click', () => safeBrowserAction({action: 'reload'}));

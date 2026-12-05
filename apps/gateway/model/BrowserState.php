@@ -209,12 +209,18 @@ final class BrowserState
             && ($state['status'] !== 'stopped' || $state['last_error'] !== LinuxBrowserSandbox::UNAVAILABLE)) {
             throw new GatewayError('BROWSER_SANDBOX_SETUP_NOT_NEEDED', '当前浏览器无需安装 Linux 沙箱组件。', 409);
         }
-        if (in_array($action, ['start', 'setup_linux_sandbox'], true)) {
-            // Concurrent console requests share one launch or one setup authorization prompt.
+        if (in_array($action, ['start', 'install', 'setup_linux_sandbox'], true)) {
+            // Concurrent console requests share one launch or one component preparation.
             $pending = $db->table('gateway_browser_commands')->where('action', $action)
-                ->where('status', 'IN', ['queued', 'running'])->order([['id', 'ASC']])->find('id');
+                ->where('status', 'IN', ['queued', 'running'])->order([['id', 'ASC']])->find('id,payload_json');
             if ($pending === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器启动状态暂不可读取。', 503);
-            if (is_array($pending)) return (int) $pending['id'];
+            if (is_array($pending)) {
+                if ($action === 'install' && (int) (json_decode((string) $pending['payload_json'], true)['revision'] ?? 0)
+                    !== (int) ($payload['revision'] ?? 0)) {
+                    throw new GatewayError('BROWSER_INSTALL_NETWORK_CHANGED', '请等待正在进行的浏览器组件准备完成，再使用新的网络设置。', 409);
+                }
+                return (int) $pending['id'];
+            }
         }
         if (!in_array($action, ['start', 'restart', 'install', 'reset_profile', 'setup_linux_sandbox'], true) && $state['status'] === 'stopped') {
             throw new GatewayError('BROWSER_NOT_RUNNING', '请先启动受控浏览器。', 409);
@@ -501,11 +507,34 @@ final class BrowserState
      */
     public static function startupProgress(int $id, array $progress): void
     {
+        self::recordCommandProgress($id, ['start', 'restart'], $progress);
+    }
+
+    /** @param int $id Owning install command. @param array $progress Stage and optional download percentage. */
+    public static function installProgress(int $id, array $progress): void
+    {
+        self::recordCommandProgress($id, ['install'], ['progress' => $progress]);
+    }
+
+    /** Update only the matching running command, leaving any terminal result intact. */
+    private static function recordCommandProgress(int $id, array $actions, array $progress): void
+    {
         $updated = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_commands')->where('id', $id)
-            ->where('action', 'IN', ['start', 'restart'])->where('status', 'running')->update([
+            ->where('action', 'IN', $actions)->where('status', 'running')->update([
                 'result_json'=>json_encode($progress, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
             ]);
-        if ($updated === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器启动诊断暂不可保存。', 503);
+        if ($updated === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器操作进度暂不可保存。', 503);
+    }
+
+    /** @return array|null Active browser installation for a console that reopened during preparation. */
+    public static function installPreparation(): ?array
+    {
+        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_commands')->where('action', 'install')
+            ->where('status', 'IN', ['queued', 'running'])->order([['id', 'ASC']])->find('id,status,result_json');
+        if ($row === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器操作状态暂不可读取。', 503);
+        if (!is_array($row)) return null;
+        $result = json_decode((string) $row['result_json'], true);
+        return ['id' => (int) $row['id'], 'status' => $row['status'], 'progress' => $result['progress'] ?? null];
     }
 
     /**

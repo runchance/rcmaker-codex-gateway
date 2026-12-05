@@ -63,6 +63,12 @@ final class Browser
             $state = BrowserState::snapshot();
             $rawState = BrowserState::state();
             $runtime = ChromeForTestingRuntime::status();
+            if (!$runtime['installed']) {
+                $runtime['preparation'] = BrowserState::installPreparation();
+                if ($runtime['preparation'] !== null) {
+                    $runtime['preparation']['wait_timeout_seconds'] = ChromeForTestingRuntime::installWaitTimeoutSeconds();
+                }
+            }
             $monitor = TaskLedger::monitor();
             $monitors = TaskLedger::monitors($closingSurfaceIds);
             $networkState = NetworkSettings::state();
@@ -127,7 +133,11 @@ final class Browser
     public function login(Request $request)
     {
         return $this->respond($request, function () use ($request): array {
-            $body = $this->body($request, ['revision']);
+            $body = $this->body($request, ['revision', 'reuse_ready']);
+            $reuseReady = $body['reuse_ready'] ?? false;
+            if (!is_bool($reuseReady)) {
+                throw new GatewayError('INVALID_BROWSER_START', '浏览器启动请求无效。');
+            }
             try {
                 $revision = (int) validator()->check($body['revision'] ?? 0, ['rule' => 'pint', 'name' => '网络配置版本']);
             } catch (\Throwable) {
@@ -139,6 +149,7 @@ final class Browser
             }
             $state = BrowserState::state();
             if ($state['status'] === 'ready') {
+                if ($reuseReady) return ['status' => 'ready'];
                 BrowserState::setAutoStart(true);
                 // A running private browser may be on Google or the connector settings page.
                 // Explicit login means navigate its manual setup tab, never a task-owned target.

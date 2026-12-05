@@ -118,6 +118,7 @@ final class ChromeForTestingRuntime
             self::fail('BROWSER_RUNTIME_PLATFORM_UNSUPPORTED', '当前平台没有可用的 Chrome for Testing Runtime。', $platform, 'detecting', 422);
         }
         self::mkdir($root);
+        self::emit($progress, ['stage' => 'locking'] + $platform);
         $lockPath = $root . DIRECTORY_SEPARATOR . '.install.lock';
         $lock = @fopen($lockPath, 'c+b');
         if ($lock === false) self::fail('BROWSER_RUNTIME_LOCK_FAILED', '无法创建浏览器 Runtime 安装锁。', $platform, 'locking');
@@ -329,6 +330,7 @@ final class ChromeForTestingRuntime
         $client = null; $lastPercent = -1; $completed = false;
         $startedAt = microtime(true); $lastProgressAt = 0.0; $receivedBytes = 0;
         try {
+            self::emit($progress, ['stage' => 'downloading'] + $platform);
             $client = curl();
             NetworkTransport::configure($client, $revision, $url, self::DOWNLOAD_TIMEOUT_SECONDS, 15, false);
             $client->setOpt(CURLOPT_LOW_SPEED_LIMIT, 1);

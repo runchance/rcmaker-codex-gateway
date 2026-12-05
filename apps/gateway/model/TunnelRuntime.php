@@ -168,6 +168,7 @@ final class TunnelRuntime
             $operation['status'] = 'running';
             $operation['started_at'] ??= time();
             $operation['owner'] = $owner;
+            unset($operation['progress']);
             self::savePreparation($state, $operation);
             return $operation;
         });
@@ -180,7 +181,14 @@ final class TunnelRuntime
             }
             $revision = NetworkSettings::revision((int) $operation['revision']);
             NetworkSettings::usable($revision);
-            self::install($revision);
+            $report = ComponentPreparationProgress::observer(static function (array $progress) use ($operation, $owner): void {
+                $state = self::state();
+                $current = self::ownedPreparation($state, $operation['id'], $owner);
+                if ($current === null) return;
+                $current['progress'] = $progress;
+                self::savePreparation($state, $current);
+            });
+            self::install($revision, $report);
         } catch (GatewayError $error) {
             $failure = ['code'=>$error->errorCode, 'message'=>$error->getMessage()];
         } catch (\Throwable) {
@@ -188,15 +196,24 @@ final class TunnelRuntime
         }
         Schema::transaction(function () use ($operation, $owner, $failure): void {
             $state = self::state();
-            $current = json_decode((string) $state['preparation_json'], true, 16, JSON_THROW_ON_ERROR);
-            if (($current['id'] ?? '') !== $operation['id'] || ($current['owner'] ?? '') !== $owner
-                || ($current['status'] ?? '') !== 'running') return;
+            $current = self::ownedPreparation($state, $operation['id'], $owner);
+            if ($current === null) return;
             $current['status'] = $failure === null ? 'succeeded' : 'failed';
             $current['finished_at'] = time();
             $current['result'] = $failure;
+            unset($current['progress']);
             self::savePreparation($state, $current, $failure === null);
         });
         return true;
+    }
+
+    /** Match progress and completion to the same running preparation and worker. */
+    private static function ownedPreparation(array $state, string $id, string $owner): ?array
+    {
+        $current = json_decode((string) $state['preparation_json'], true, 16, JSON_THROW_ON_ERROR);
+        if (($current['id'] ?? '') !== $id || ($current['owner'] ?? '') !== $owner
+            || ($current['status'] ?? '') !== 'running') return null;
+        return $current;
     }
 
     /** Return only public operation facts; the worker incarnation is never an API capability. */
@@ -208,7 +225,7 @@ final class TunnelRuntime
         return $operation;
     }
 
-    /** Save one fenced intent/result inside the caller's short transaction, preserving daemon/user state. */
+    /** Save only if the previously read operation still matches, preserving daemon and user state. */
     private static function savePreparation(array $state, array $operation, bool $installed = false): void
     {
         $values = ['preparation_json'=>json_encode($operation, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)];
@@ -364,8 +381,9 @@ final class TunnelRuntime
     }
 
     /** Validate, clean and publish the private executable while holding one installation lock. */
-    private static function install(array $revision): string
+    private static function install(array $revision, ?\Closure $progress = null): string
     {
+        $progress?->__invoke(['stage'=>'detecting']);
         self::ensureDirs();
         $binary = self::binaryPath();
         $manifestFile = self::manifestPath();
@@ -374,6 +392,7 @@ final class TunnelRuntime
         $deadline = microtime(true) + 120;
         $locked = false;
         try {
+            $progress?->__invoke(['stage'=>'locking']);
             do {
                 $locked = flock($lock, LOCK_EX | LOCK_NB);
                 if (!$locked) usleep(50000);
@@ -384,6 +403,7 @@ final class TunnelRuntime
             clearstatcache(true, $manifestFile);
             self::cleanupStaleInstallArtifacts(self::root(), $binary);
             if (is_file($binary) && is_file($manifestFile)) {
+                $progress?->__invoke(['stage'=>'validating']);
                 try {
                     $manifest = json_decode((string) file_get_contents($manifestFile), true, 16, JSON_THROW_ON_ERROR);
                     if (($manifest['version'] ?? null) === 1
@@ -403,9 +423,11 @@ final class TunnelRuntime
 
             $asset = self::assetName();
             $archive = self::root() . '/tmp/' . $asset;
+            $progress?->__invoke(['stage'=>'fetching_manifest']);
             $sums = self::downloadText($revision, self::RELEASE_BASE . '/SHA256SUMS.txt', 1048576);
             $expected = self::checksumFor($sums, $asset);
-            self::downloadFile($revision, self::RELEASE_BASE . '/' . $asset, $archive);
+            self::downloadFile($revision, self::RELEASE_BASE . '/' . $asset, $archive, $progress);
+            $progress?->__invoke(['stage'=>'validating']);
             $actual = hash_file('sha256', $archive);
             if (!is_string($actual) || !hash_equals($expected, strtolower($actual))) {
                 self::removeFile($archive);
@@ -413,11 +435,14 @@ final class TunnelRuntime
             }
             $staged = $binary . '.install-' . getmypid() . '-' . bin2hex(random_bytes(4))
                 . (PHP_OS_FAMILY === 'Windows' ? '.exe' : '');
+            $progress?->__invoke(['stage'=>'extracting']);
             self::extractBinary($archive, $staged);
+            $progress?->__invoke(['stage'=>'validating']);
             if (!self::binaryReportsVersion($staged)) {
                 self::removeFile($staged);
                 throw new GatewayError('TUNNEL_VERSION_MISMATCH', '下载的工具隧道版本与固定版本不一致。', 502);
             }
+            $progress?->__invoke(['stage'=>'installing']);
             self::removeFile($binary, true);
             if (!self::moveFile($staged, $binary)) {
                 self::removeFile($staged);
@@ -535,7 +560,8 @@ final class TunnelRuntime
         } finally { $client->close(); }
     }
 
-    private static function downloadFile(array $revision, string $url, string $path): void
+    /** Download the owned archive and report only bytes received within the transfer limit. */
+    private static function downloadFile(array $revision, string $url, string $path, ?\Closure $progress = null): void
     {
         $part = $path . '.part';
         self::removeFile($part);
@@ -544,13 +570,16 @@ final class TunnelRuntime
         $client = curl();
         $ok = false;
         try {
+            $progress?->__invoke(['stage'=>'downloading']);
             NetworkTransport::configure($client, $revision, $url, self::DOWNLOAD_TIMEOUT_SECONDS, 15, true);
             $client->setOpt(CURLOPT_LOW_SPEED_LIMIT, 1);
             $client->setOpt(CURLOPT_LOW_SPEED_TIME, 120);
             $client->setFile($file);
             $client->setOpt(CURLOPT_MAXFILESIZE, self::MAX_DOWNLOAD_BYTES);
-            $client->progress(static function ($resource, $total, $downloaded) {
-                return ($downloaded > self::MAX_DOWNLOAD_BYTES || ($total > 0 && $total > self::MAX_DOWNLOAD_BYTES)) ? 1 : 0;
+            $client->progress(static function ($resource, $total, $downloaded) use ($progress): int {
+                if ($downloaded > self::MAX_DOWNLOAD_BYTES || ($total > 0 && $total > self::MAX_DOWNLOAD_BYTES)) return 1;
+                $progress?->__invoke(['stage'=>'downloading','downloaded'=>(int) $downloaded,'total'=>(int) $total]);
+                return 0;
             });
             $client->get($url);
             $ok = (int) $client->curlErrorCode === 0 && (int) $client->httpStatusCode === 200;

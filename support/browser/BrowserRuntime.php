@@ -1381,7 +1381,11 @@ final class BrowserRuntime
     {
         $revision = NetworkSettings::revision((int) ($payload['revision'] ?? 0));
         $lastHeartbeat = 0.0;
-        $runtime = BrowserProcess::select('bundled', $revision, static function (array $event) use (&$lastHeartbeat): void {
+        $report = \app\gateway\model\ComponentPreparationProgress::observer(
+            static fn(array $progress) => BrowserState::installProgress($commandId, $progress)
+        );
+        $runtime = BrowserProcess::select('bundled', $revision, static function (array $event) use ($report, &$lastHeartbeat): void {
+            $report($event);
             $now = microtime(true);
             if ($now - $lastHeartbeat < 5.0) return;
             BrowserState::heartbeat();

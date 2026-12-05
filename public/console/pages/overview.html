@@ -136,8 +136,26 @@
     <div id="runtime-layer" class="setup-layer">
         <h2>准备运行组件</h2>
         <p class="muted">系统会自动识别当前电脑并准备所需组件。组件只保存在本应用目录中。</p>
+        <ul class="setup-component-list">
+            <li>
+                <div class="setup-component-heading">
+                    <strong id="runtime-chrome-label">内置 Chrome</strong>
+                    <span id="runtime-chrome-stage" class="muted" role="status">等待准备</span>
+                    <span id="runtime-chrome-percent" class="setup-component-percent" hidden></span>
+                </div>
+                <progress id="runtime-chrome-meter" max="100" aria-labelledby="runtime-chrome-label" aria-describedby="runtime-chrome-stage" hidden></progress>
+            </li>
+            <li>
+                <div class="setup-component-heading">
+                    <strong id="runtime-tunnel-label">工具连接组件</strong>
+                    <span id="runtime-tunnel-stage" class="muted" role="status">等待准备</span>
+                    <span id="runtime-tunnel-percent" class="setup-component-percent" hidden></span>
+                </div>
+                <progress id="runtime-tunnel-meter" max="100" aria-labelledby="runtime-tunnel-label" aria-describedby="runtime-tunnel-stage" hidden></progress>
+            </li>
+        </ul>
         <div class="setup-layer-actions"><button id="runtime-confirm" type="button" class="layui-btn">开始准备</button></div>
-        <div id="runtime-progress" class="notice setup-layer-status">等待开始。</div>
+        <div id="runtime-progress" class="notice setup-layer-status" role="status" hidden></div>
     </div>
 
     <div id="account-layer" class="setup-layer">
