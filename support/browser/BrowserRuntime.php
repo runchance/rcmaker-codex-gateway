@@ -63,6 +63,9 @@ final class BrowserRuntime
     private const TASK_PREVIOUS_PAGE_STOP_SECONDS = 90;
     /** First-profile recovery requires a continuous absence of initialization progress. */
     private const COLD_PROFILE_IDLE_RETRY_SECONDS = 45.0;
+    private const LOGIN_NAVIGATION_TIMEOUT_SECONDS = 30.0;
+    private const STARTUP_LOCATION_TIMEOUT_SECONDS = 10.0;
+    private const FIRST_FRAME_TIMEOUT_SECONDS = 20.0;
 
     private CdpClient $cdp;
     private CdpClient $taskCdp;
@@ -633,6 +636,7 @@ final class BrowserRuntime
         if ($this->screenshotBusy || $this->connecting || $this->switchingTarget || !$this->cdp->ready()) return;
         $state = BrowserState::state();
         if ($state['status'] !== 'ready' && !($state['status'] === 'starting' && $this->pendingStartCommand !== null)) return;
+        $timeout = $this->pendingStartCommand !== null ? self::FIRST_FRAME_TIMEOUT_SECONDS : 4.0;
         $this->screenshotBusy = true;
         $this->cdp->send('Page.captureScreenshot', [
             'format' => 'jpeg', 'quality' => 68, 'fromSurface' => true, 'captureBeyondViewport' => false,
@@ -674,7 +678,7 @@ final class BrowserRuntime
                 }
             } catch (\Throwable) {
             }
-        }, 4.0);
+        }, $timeout);
     }
 
     /** Keep the viewed task page at its latest message and capture it for the console monitor. */
@@ -932,7 +936,8 @@ final class BrowserRuntime
                 'native_window' => $this->nativeWindow((int) $command['id'], $payload),
                 'stop' => $this->stopBrowser((int) $command['id']),
                 'reset_profile' => $this->resetProfile((int) $command['id']),
-                'navigate' => $this->cdpCommand((int) $command['id'], 'Page.navigate', ['url' => (string) $payload['url']]),
+                'navigate' => $this->cdpCommand((int) $command['id'], 'Page.navigate', ['url' => (string) $payload['url']],
+                    !empty($payload['setup_login']) ? self::LOGIN_NAVIGATION_TIMEOUT_SECONDS : 5.0),
                 'click' => $this->click((int) $command['id'], (float) $payload['x'], (float) $payload['y']),
                 'scroll' => $this->scroll(
                     (int) $command['id'],
@@ -1490,7 +1495,7 @@ final class BrowserRuntime
         ]);
         @unlink(self::screenshotPath());
         $this->pendingStartCommand = $commandId;
-        $this->startDeadline = microtime(true) + (float) Config::get('gateway', 'browser_start_timeout_seconds');
+        $this->startDeadline = microtime(true) + BrowserState::startupTimeoutSeconds($state);
         $this->startupPageCreation = null;
         $this->startupPlan = ['revision'=>$revisionId, 'browser'=>$preference, 'cold_profile'=>$coldProfile,
             'retry_count'=>0, 'launch_nonce'=>BrowserState::state()['launch_nonce'],
@@ -2836,7 +2841,7 @@ JS;
                 return;
             }
             $this->navigateStartup($commandId);
-        }, 3.0);
+        }, self::STARTUP_LOCATION_TIMEOUT_SECONDS);
     }
 
     /** Navigate once, then reconcile a lost/late Page.navigate reply against the live renderer. */
@@ -2856,7 +2861,7 @@ JS;
                     return;
                 }
                 $this->verifyStartupLocation($commandId, $navigationError, 0);
-            }, 8.0);
+            }, self::LOGIN_NAVIGATION_TIMEOUT_SECONDS);
     }
 
     private function verifyStartupLocation(?int $commandId, array $navigationError, int $attempt): void
@@ -2878,7 +2883,7 @@ JS;
             $this->connecting = false;
             $this->switchingTarget = false;
             $this->connectionFailed('BROWSER_INITIAL_NAVIGATION_FAILED', $navigationError);
-        }, 2.0);
+        }, self::STARTUP_LOCATION_TIMEOUT_SECONDS);
     }
 
     private static function sameOrigin(string $actual, string $expected): bool
@@ -2907,7 +2912,8 @@ JS;
         }
     }
 
-    private function cdpCommand(int $commandId, string $method, array $params): void
+    /** Dispatch one manual action with the deadline for that operation. */
+    private function cdpCommand(int $commandId, string $method, array $params, float $timeout = 5.0): void
     {
         if (!$this->cdp->ready()) {
             $this->failCommand($commandId, 'BROWSER_CDP_DISCONNECTED', '浏览器控制连接不可用。');
@@ -2921,7 +2927,7 @@ JS;
             $this->finishCommand($commandId, $result);
             $this->refreshMetadata();
             $this->captureAfterManualInput();
-        });
+        }, $timeout);
     }
 
     private function click(int $commandId, float $x, float $y): void

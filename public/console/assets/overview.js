@@ -4,7 +4,7 @@
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     let snapshot = null, reading = false, busy = false, activeLayer = null, setupDialogIndex = null;
     let usageSnapshot = null;
-    let accountResetPending = false, accountResetting = false;
+    let accountResetPending = false, accountResetting = false, nativeSignIn = null;
     let screenshotBusy = false, screenshotTimer = null, stateTimer = null, networkMode = 'direct';
     let lastScreenshotSequence = 0, screenshotObjectUrl = null;
     let surfaceInteractionUntil = 0;
@@ -21,6 +21,9 @@
     // Connector verification includes queued work and up to three MCP receipt waits.
     // This only bounds observation; it neither cancels nor resubmits the backend check.
     const CONNECTOR_PROBE_WAIT_MS = 600000;
+    const LOGIN_PAGE_WAIT_MS = 360000;
+    // After returning from Chrome, switch to guidance if confirmation is slow. Polling continues.
+    const NATIVE_SIGN_IN_FEEDBACK_MS = 60000;
 
     /** Saved server evidence defines resumable setup; no local completion flag grants readiness. */
     function setupState(state, codex) {
@@ -273,8 +276,18 @@
     function error(message) {
         byId('error').textContent = message || ''; byId('error').hidden = !message;
     }
-    function progress(id, message, tone) {
-        const el = byId(id); el.textContent = message; el.className = 'notice setup-layer-status' + (tone ? ' ' + tone : '');
+    function progress(id, message, tone, pending = false) {
+        const el = byId(id);
+        if (el.textContent !== message || el.classList.contains('setup-loading') !== pending) {
+            el.textContent = message;
+            if (pending) {
+                const icon = document.createElement('i');
+                icon.className = 'layui-icon layui-icon-loading layui-anim layui-anim-rotate layui-anim-loop';
+                icon.setAttribute('aria-hidden', 'true');
+                el.prepend(icon);
+            }
+        }
+        el.className = 'notice setup-layer-status' + (tone ? ' ' + tone : '') + (pending ? ' setup-loading' : '');
     }
     function loading(button, value, label) {
         if (!button) return;
@@ -386,6 +399,7 @@
         const passive = Boolean(options && options.passive);
         if (passive && (reading || document.hidden || (Gateway.isPageActive && !Gateway.isPageActive()))) return snapshot;
         const sequence = ++refreshSequence;
+        const observedNativeSignIn = nativeSignIn;
         reading = true;
         if (!passive) byId('refresh').disabled = true;
         try {
@@ -398,10 +412,10 @@
             if (passive && (busy || (Gateway.automaticRefreshAllowed && !Gateway.automaticRefreshAllowed({allowLayers: true})))) return state;
             render(state);
             if (!busy) renderCodexStatus();
-            renderWizard(state);
-            if (activeLayer === 'account' && state.accountReady) {
-                progress('account-progress', state.modelReady ? I18n.t('登录和模型连接检查均已通过。') : (state.modelError ? I18n.error(state.modelError, state.modelErrorCode) : I18n.t('ChatGPT 已登录，正在检查模型连接…')), state.modelReady ? '' : 'warning');
+            if (activeLayer === 'account' && !accountResetting && observedNativeSignIn === nativeSignIn) {
+                renderAccountProgress(state, state.browser.native_window?.visible === false);
             }
+            renderWizard(state);
             if (activeLayer === 'tools' && state.toolsReady) progress('tools-progress', I18n.t('工具连接已验证。'));
             error('');
             if (Gateway.notifyStateChange && !passive) Gateway.notifyStateChange('readiness');
@@ -439,7 +453,14 @@
     }
     /** Enqueue once, with a command-specific UI wait and optional polling cadence; other callers keep the existing default. */
     async function browserCommand(path, body, timeoutMs, pollIntervalMs = 100) {
-        const queued = await Gateway.request(path, body || {});
+        const login = path === '/api/browser/login';
+        const queued = await Gateway.request(path, body || {}, login ? 30000 : undefined);
+        if (login) {
+            const seconds = Number(queued?.wait_timeout_seconds);
+            if (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 3600) {
+                timeoutMs = Math.max(timeoutMs, seconds * 1000);
+            }
+        }
         if (path === '/api/browser/profile/reset' && queued?.id && Gateway.notifyStateChange) Gateway.notifyStateChange('profile-reset-started');
         if (queued && queued.id) {
             if (path === '/api/browser/install') {
@@ -452,12 +473,18 @@
             }
             return waitBrowserCommand(queued.id, timeoutMs, pollIntervalMs);
         }
-        if (path === '/api/browser/login' && queued && queued.status === 'starting') {
+        if (login && queued?.status === 'starting') {
             // A worker reattachment may have no live start command. Observe it without issuing
             // another login/navigation operation or announcing the page ready prematurely.
             const deadline = Date.now() + timeoutMs;
             while (Date.now() < deadline) {
-                const state = await Gateway.request('/api/browser');
+                let state;
+                try { state = await Gateway.request('/api/browser'); }
+                catch (error) {
+                    if (!error.resultUnconfirmed) throw error;
+                    await sleep(1000);
+                    continue;
+                }
                 if (state.status === 'ready' && state.worker_ready && Number(state.screenshot_sequence) > 0) return state;
                 if (state.status === 'stopped' || state.status === 'error') {
                     const error = new Error(I18n.error(state.last_error || I18n.t('浏览器操作失败。'), state.last_error));
@@ -640,31 +667,79 @@
     /** Provision a missing sandbox during an explicit login action and retry the same network revision once. */
     async function openLoginPage(progressId) {
         const body = {revision: Number(snapshot.network.saved.id)};
+        const starting = '正在启动内置 Chrome 并加载 ChatGPT 登录页面…';
+        progress(progressId, I18n.t(snapshot.browser.status === 'ready' ? '正在打开项目自己的 ChatGPT 登录页面…' : starting), '', true);
         try {
-            return await browserCommand('/api/browser/login', body, 300000);
+            return await browserCommand('/api/browser/login', body, LOGIN_PAGE_WAIT_MS, 500);
         } catch (error) {
             if (error.code !== 'BROWSER_LINUX_SANDBOX_UNAVAILABLE') throw error;
         }
-        progress(progressId, I18n.t('正在下载 Chrome 沙箱组件。系统弹出授权窗口时，请确认安装。'));
+        progress(progressId, I18n.t('正在下载 Chrome 沙箱组件。系统弹出授权窗口时，请确认安装。'), '', true);
         await browserCommand('/api/browser/setup-linux-sandbox', body, 500000, 500);
-        progress(progressId, I18n.t('正在打开项目自己的 ChatGPT 登录页面…'));
-        return browserCommand('/api/browser/login', body, 300000);
+        progress(progressId, I18n.t(starting), '', true);
+        return browserCommand('/api/browser/login', body, LOGIN_PAGE_WAIT_MS, 500);
+    }
+
+    /** Render the native sign-in handoff until readiness is confirmed by the existing browser check. */
+    function renderAccountProgress(state, returned = false) {
+        if (state?.browser?.profile_reset_required) {
+            nativeSignIn = null;
+            progress('account-progress', I18n.t('上次清空未完成，请先继续清空内置 Chrome 登录资料。'), 'warning');
+            return true;
+        }
+        if (state?.accountReady) {
+            nativeSignIn = null;
+            if (state.modelReady) {
+                progress('account-progress', I18n.t('登录和模型连接检查均已通过。'));
+            } else if (state.modelError) {
+                progress('account-progress', I18n.t('ChatGPT 已登录') + ' · ' + I18n.error(state.modelError, state.modelErrorCode), 'warning');
+            } else {
+                progress('account-progress', I18n.t('ChatGPT 已登录，正在检查模型连接…'), '', true);
+            }
+            return true;
+        }
+        if (!nativeSignIn) return false;
+        if (['stopped', 'error'].includes(state?.browser?.status)) {
+            nativeSignIn = null;
+            progress('account-progress', I18n.t('点击“打开登录页面”重新登录。'));
+            return true;
+        }
+        if (returned) nativeSignIn.checkUntil ??= Date.now() + NATIVE_SIGN_IN_FEEDBACK_MS;
+        if (nativeSignIn.checkUntil === null) {
+            progress('account-progress', I18n.t('请在原生 Chrome 窗口完成登录。返回控制台后会自动检查。'), '', true);
+        } else if (Date.now() < nativeSignIn.checkUntil) {
+            progress('account-progress', I18n.t('正在确认 ChatGPT 登录状态…'), '', true);
+        } else {
+            progress('account-progress', I18n.t('暂未确认登录。可重新打开原生浏览器检查登录状态。'), 'warning');
+        }
+        return true;
     }
 
     /** Optional native-window controls share the private browser, without replacing the old setup action handlers. */
     async function nativeBrowser(mode, prefix) {
         if (busy || accountResetPending || accountResetting || !snapshot || !snapshot.runtimeReady) return;
         const button = byId(prefix + '-native-' + (mode === 'show' ? 'open' : 'hide'));
+        const progressId = prefix + '-progress';
         busy = true; loading(button, true, I18n.t('正在处理…'));
         try {
             if (mode === 'show' && snapshot.browser.status !== 'ready') {
-                await openLoginPage(prefix === 'account' ? 'account-progress' : 'tools-progress');
+                await openLoginPage(progressId);
             }
             await browserCommand('/api/browser/native-window', {mode}, 60000);
-            progress(prefix === 'account' ? 'account-progress' : 'tools-progress', mode === 'show'
-                ? I18n.t('原生浏览器已打开，请在独立 Chrome 窗口中操作。')
-                : I18n.t('原生浏览器已收起，登录资料和其他任务页面保持保留。'));
-        } catch (error) { progress(prefix === 'account' ? 'account-progress' : 'tools-progress', error.message, 'warning'); }
+            if (prefix === 'account' && (nativeSignIn || (mode === 'show' && !snapshot.accountReady))) {
+                if (mode === 'show') nativeSignIn = {checkUntil: null};
+                // The command just confirmed the window action; the previous poll can predate it.
+                renderAccountProgress(snapshot.accountReady ? snapshot : null, mode === 'hide');
+                refresh({passive: true});
+            } else {
+                progress(progressId, mode === 'show'
+                    ? I18n.t('原生浏览器已打开，请在独立 Chrome 窗口中操作。')
+                    : I18n.t('原生浏览器已收起，登录资料和其他任务页面保持保留。'));
+            }
+        } catch (error) {
+            if (prefix === 'account') nativeSignIn = null;
+            progress(progressId, error.message, 'warning');
+        }
         finally { busy = false; loading(button, false); }
     }
 
@@ -675,12 +750,18 @@
             return;
         }
         const button = byId('account-start'); busy = true; loading(button, true, I18n.t('正在打开…'));
-        progress('account-progress', I18n.t('正在打开项目自己的 ChatGPT 登录页面…'));
+        const nativeControls = [byId('account-native-open'), byId('account-native-hide')];
+        nativeControls.forEach(control => { control.disabled = true; });
+        nativeSignIn = null;
         try {
             await openLoginPage('account-progress');
             progress('account-progress', I18n.t('页面已打开，请在下方完成登录。')); await refreshScreenshot(); await refresh();
         } catch (e) { progress('account-progress', e.message, 'warning'); }
-        finally { busy = false; loading(button, false); }
+        finally {
+            busy = false;
+            loading(button, false);
+            nativeControls.forEach(control => { control.disabled = false; });
+        }
     }
     function setAccountControlsDisabled(disabled) {
         ['account-start', 'account-reload', 'account-reset', 'account-text', 'account-send', 'account-enter'].forEach(id => {
@@ -697,6 +778,7 @@
         const button = byId('account-reset');
         button.dataset.label = button.textContent;
         busy = true; accountResetting = true;
+        nativeSignIn = null;
         setAccountControlsDisabled(true); loading(button, true, I18n.t('正在清空…'));
         stopScreenshotLoop();
         progress('account-progress', I18n.t('正在关闭 RCMAKER 自有 Chrome 并清空登录资料；请等待操作完成…'));
@@ -913,9 +995,7 @@
     window.addEventListener('gateway-language-changed', () => {
         if (snapshot) render(snapshot, true);
         if (snapshot) renderWizard(snapshot);
-        if (snapshot && activeLayer === 'account' && !busy && snapshot.accountReady && !snapshot.modelReady && snapshot.modelError) {
-            progress('account-progress', I18n.error(snapshot.modelError, snapshot.modelErrorCode), 'warning');
-        }
+        if (snapshot && activeLayer === 'account' && !busy) renderAccountProgress(snapshot);
         if (codexStatus) { renderCodexDetails(); renderCompressionIndicator(); }
         if (usageSnapshot) renderUsage(usageSnapshot);
     });
@@ -941,7 +1021,7 @@
     });
     byId('runtime-confirm').addEventListener('click', prepareRuntime);
     byId('open-login').addEventListener('click', () => {
-        progress('account-progress', snapshot && snapshot.modelReady ? I18n.t('当前 ChatGPT 登录和模型连接均正常。') : (snapshot && snapshot.accountReady ? (snapshot.modelError ? I18n.error(snapshot.modelError, snapshot.modelErrorCode) : I18n.t('已登录，正在检查模型连接…')) : I18n.t('点击“打开登录页面”开始。')));
+        if (!renderAccountProgress(snapshot)) progress('account-progress', I18n.t('点击“打开登录页面”开始。'));
         openLayer('account', I18n.t('登录 ChatGPT'), true);
     });
     byId('account-start').addEventListener('click', startLogin);
@@ -1057,7 +1137,10 @@
         byId('wizard-content').appendChild(byId('error'));
     }
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh({passive: true}); });
-    if (Gateway.onPageActivate) Gateway.onPageActivate(() => refresh({passive: true}));
+    if (Gateway.onPageActivate) Gateway.onPageActivate(() => {
+        if (activeLayer === 'account' && nativeSignIn && !busy) renderAccountProgress(null, true);
+        return refresh({passive: true});
+    });
     window.addEventListener('gateway-profile-reset', () => { autoConnectorAttempt = null; refresh(); });
     window.addEventListener('gateway:state-change', event => {
         if (event.detail?.reason === 'profile-reset') { autoConnectorAttempt = null; refresh(); }

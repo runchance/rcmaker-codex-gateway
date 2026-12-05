@@ -47,8 +47,9 @@ layui.use(['admin', 'layer'], function () {
 
     /** Emit activation instead of reloading documents, preserving forms, selection and scroll position. */
     function activateCurrent(force) {
-        const frame = document.querySelector('#content .layui-tab-item.layui-show > iframe');
-        if (!frame || setupLayer !== null || document.hidden) return;
+        const frame = setupLayer === null ? document.querySelector('#content .layui-tab-item.layui-show > iframe')
+            : (force ? setupFrame : null);
+        if (!frame || document.hidden) return;
         if (!force && frame === activeFrame) return;
         activeFrame = frame;
         try { frame.contentWindow.dispatchEvent(new frame.contentWindow.CustomEvent('gateway:page-activate')); } catch (_) {}

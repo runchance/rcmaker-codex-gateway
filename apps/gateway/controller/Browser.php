@@ -144,8 +144,11 @@ final class Browser
                 // Explicit login means navigate its manual setup tab, never a task-owned target.
                 $targets = (array) Config::get('gateway', 'probe_targets');
                 $url = $this->url($targets['model_site']['url'] ?? 'https://chatgpt.com/');
-                return ['id'=>BrowserState::enqueue('navigate', ['url'=>$url], true), 'status'=>'queued'];
+                return ['id'=>BrowserState::enqueue('navigate', ['url'=>$url, 'setup_login'=>true], true), 'status'=>'queued'];
             }
+            // The console observes the queue and component preparation before the launch timer starts.
+            $waitSeconds = BrowserState::startupTimeoutSeconds($state)
+                + (int) Config::get('gateway', 'browser_runtime_lock_timeout_seconds') + 60;
             if ($state['status'] === 'starting') {
                 BrowserState::setAutoStart(true);
                 $pending = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_commands')->where('action', 'start')
@@ -153,7 +156,8 @@ final class Browser
                 if ($pending === false) throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器启动状态暂不可读取。', 503);
                 // Return the real launch ID; a reattached worker can instead be observed by
                 // the console's read-only readiness wait. Neither path launches another Chrome.
-                return ['id'=>is_array($pending) ? (int) $pending['id'] : null, 'status'=>'starting'];
+                return ['id'=>is_array($pending) ? (int) $pending['id'] : null, 'status'=>'starting',
+                    'wait_timeout_seconds'=>$waitSeconds];
             }
             if ($state['status'] !== 'stopped') {
                 throw new GatewayError('BROWSER_RESTART_REQUIRED', '浏览器状态需要恢复，请重试登录检查。', 409);
@@ -163,7 +167,7 @@ final class Browser
                 'browser' => 'bundled',
             ], false);
             BrowserState::setAutoStart(true);
-            return ['id' => $id, 'status' => 'queued'];
+            return ['id' => $id, 'status' => 'queued', 'wait_timeout_seconds'=>$waitSeconds];
         }, 202);
     }
 

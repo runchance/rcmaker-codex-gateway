@@ -466,6 +466,7 @@ p { line-height: 1.65; }
 .gateway-page :is(.task-conversation-turn, .task-web-audit-message) > summary > strong { flex: 1 1 180px; min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
     .gateway-page details > summary, .gateway-page details > summary::before { transition: none; }
+    .setup-layer-status.setup-loading .layui-anim-loop { animation: none; }
 }
 .diagnostics-layout { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
 .diagnostic-inclusions { margin: 24px 0 0; }
