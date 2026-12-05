@@ -7,6 +7,10 @@ use RuntimeException;
 /** PHP ownership of external runtime trees, independent of HTTP requests and shell profiles. */
 final class OwnedRuntime
 {
+    public const LAUNCH_ACK_TIMEOUT = 1;
+    public const LAUNCH_ACK_UNCONFIRMED = 2;
+    private const WINDOWS_CHROME_LAUNCH_ACK_SECONDS = 45;
+
     /**
      * Give a Windows runtime a project-unique image name, keeping its signed bytes and DLL directory.
      * The name also identifies detached children after a root crash. Unix uses a private process group.
@@ -115,10 +119,18 @@ final class OwnedRuntime
                 'scope' => $scope, 'role' => $role, 'log' => $log], JSON_THROW_ON_ERROR);
             if (strlen($payload) > 1048575) throw new RuntimeException('Runtime handoff too large.');
             self::write($control, $payload . "\n");
+            // The Windows guardian checks and, when necessary, reclaims the private process
+            // tree before starting Chrome. Bounded OS queries can outlast the hello timeout.
+            if (PHP_OS_FAMILY === 'Windows' && $role === 'chrome') {
+                stream_set_timeout($control, self::WINDOWS_CHROME_LAUNCH_ACK_SECONDS);
+            }
             $ack = json_decode((string) fgets($control, 8192), true);
             if (!is_array($ack) || !hash_equals($token, (string) ($ack['token'] ?? ''))
                 || (int) ($ack['pid'] ?? 0) < 1 || (int) ($ack['guardian_pid'] ?? 0) < 1) {
-                throw new RuntimeException('PHP runtime guardian did not establish ownership.');
+                if (!empty(stream_get_meta_data($control)['timed_out'])) {
+                    throw new RuntimeException('PHP runtime guardian launch acknowledgement timed out.', self::LAUNCH_ACK_TIMEOUT);
+                }
+                throw new RuntimeException('PHP runtime guardian did not establish ownership.', self::LAUNCH_ACK_UNCONFIRMED);
             }
             stream_set_blocking($control, false);
             return ['process' => $process, 'control' => $control, 'pid' => (int) $ack['pid'],
@@ -229,6 +241,9 @@ final class OwnedRuntime
             @fread($control, 8192);
             if (feof($control)) return 1;
             self::cleanWindows($scope, $spec['role']);
+            // A cancelled launcher may have closed its socket while Windows cleanup ran.
+            @fread($control, 8192);
+            if (feof($control)) return 1;
             $child = proc_open($command, [0 => ['file', $null, 'r'], 1 => ['file', $spec['log'], 'a'],
                 2 => ['file', $spec['log'], 'a']], $pipes, $scope, $spec['environment'],
                 ['bypass_shell' => true]);

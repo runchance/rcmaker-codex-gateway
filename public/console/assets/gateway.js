@@ -2,7 +2,8 @@
 (function () {
     'use strict';
     let bootstrapPromise;
-    let modelProbe = {at: 0, ready: false, error: ''};
+    let modelProbe = {at: 0, ready: false, error: '', missingSince: 0};
+    const MODEL_CATALOG_FEEDBACK_MS = 120000;
     let admittedState = null;
     let lastInteractionAt = 0;
     let pointerHeld = false;
@@ -223,18 +224,22 @@
 
     async function modelConnection(accountReady) {
         if (!accountReady) {
-            modelProbe = {at: 0, ready: false, error: ''};
+            modelProbe = {at: 0, ready: false, error: '', missingSince: 0};
             return modelProbe;
         }
         if (Date.now() - modelProbe.at < 5000) return modelProbe;
         try {
             const models = await request('/v1/models', undefined, 8000);
             // The compatibility route exists before the current browser's model catalog is observed.
-            modelProbe = {at: Date.now(), ready: Array.isArray(models) && models.some(model =>
-                typeof model?.id === 'string' && model.id.startsWith('chatgpt-web/') && model.id !== 'chatgpt-web/current'), error: ''};
-            if (!modelProbe.ready) modelProbe.error = I18n.t('模型目录暂未返回可用模型。');
+            const at = Date.now();
+            const ready = Array.isArray(models) && models.some(model =>
+                typeof model?.id === 'string' && model.id.startsWith('chatgpt-web/') && model.id !== 'chatgpt-web/current');
+            const missingSince = ready ? 0 : (modelProbe.missingSince || at);
+            const delayed = missingSince > 0 && at - missingSince >= MODEL_CATALOG_FEEDBACK_MS;
+            modelProbe = {at, ready, missingSince, error: delayed ? I18n.t('模型同步用时较长，控制台会继续自动检查。') : ''};
         } catch (error) {
-            modelProbe = {at: Date.now(), ready: false, error: error.originalMessage || error.message || I18n.t('模型连接检查失败。'), errorCode: error.code || ''};
+            modelProbe = {at: Date.now(), ready: false, missingSince: modelProbe.missingSince,
+                error: error.originalMessage || error.message || I18n.t('模型连接检查失败。'), errorCode: error.code || ''};
         }
         return modelProbe;
     }

@@ -136,8 +136,18 @@ final class BrowserProcess
         $args[] = self::initialUrl($initialUrl);
         $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $environment = self::privateEnvironment($home, $cache, $temp);
-        $owned = \support\process\OwnedRuntime::launch($args, $environment,
-            (string) Config::get('gateway', 'browser_runtime_dir'), 'chrome', $stderrTarget);
+        try {
+            $owned = \support\process\OwnedRuntime::launch($args, $environment,
+                (string) Config::get('gateway', 'browser_runtime_dir'), 'chrome', $stderrTarget);
+        } catch (\RuntimeException $error) {
+            throw match ($error->getCode()) {
+                \support\process\OwnedRuntime::LAUNCH_ACK_TIMEOUT =>
+                    new GatewayError('BROWSER_LAUNCH_ACK_TIMEOUT', '等待内置 Chrome 启动确认超时。请查看浏览器启动日志后重试。', 503),
+                \support\process\OwnedRuntime::LAUNCH_ACK_UNCONFIRMED =>
+                    new GatewayError('BROWSER_LAUNCH_ACK_UNCONFIRMED', '未收到有效的 Chrome 启动确认。请查看浏览器启动日志。', 503),
+                default => $error,
+            };
+        }
         return $owned + ['kind' => $browser['kind'], 'profile' => $profile, 'debug_port' => $debugPort,
             'stderr_log' => $stderrTarget, 'mode' => 'controlled', 'provider' => 'bundled'];
     }

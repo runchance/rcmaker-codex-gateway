@@ -13,18 +13,6 @@ final class BrowserState
     public const CAPABILITY_MAX_AGE_SECONDS = 20;
     /** SQLite reservations can briefly delay heartbeat writes; this is liveness, not a task timeout. */
     public const WORKER_HEARTBEAT_MAX_AGE_SECONDS = 30;
-    private const INITIAL_SIGN_IN_START_SECONDS = 300;
-
-    /**
-     * Allow extra time to initialize a profile before its first confirmed sign-in.
-     * @param array $browser Durable browser state captured before launch.
-     * @return int Seconds from Chrome launch to both control connections and the first frame.
-     */
-    public static function startupTimeoutSeconds(array $browser): int
-    {
-        $configured = (int) \RC\Config::get('gateway', 'browser_start_timeout_seconds');
-        return empty($browser['setup_completed']) ? max($configured, self::INITIAL_SIGN_IN_START_SECONDS) : $configured;
-    }
 
     /**
      * Check worker liveness consistently without treating a live worker as a ready browser.

@@ -21,7 +21,7 @@
     // Connector verification includes queued work and up to three MCP receipt waits.
     // This only bounds observation; it neither cancels nor resubmits the backend check.
     const CONNECTOR_PROBE_WAIT_MS = 600000;
-    const LOGIN_PAGE_WAIT_MS = 360000;
+    const LOGIN_PAGE_WAIT_MS = 300000;
     // After returning from Chrome, switch to guidance if confirmation is slow. Polling continues.
     const NATIVE_SIGN_IN_FEEDBACK_MS = 60000;
 
@@ -61,19 +61,20 @@
         document.querySelectorAll('[data-tool-step]').forEach(panel => { panel.hidden = panel.dataset.toolStep !== step; });
         byId('tools-surface-panel').hidden = true;
         if (step === 'network') prepareNetworkFields();
+        if (step === 'account' && snapshot?.accountReady) renderAccountProgress(snapshot);
         if (['tunnel', 'connector'].includes(step) && snapshot) fillToolFields();
         if (step === 'account' || step === 'connector') startScreenshotLoop();
         byId('wizard-title').textContent = I18n.t('开始使用');
     }
 
     /** Update only wizard navigation; verified transitions never erase an in-progress form. */
-    function renderWizard(state) {
+    function renderWizard(state, allowTransition = true) {
         if (!wizardMode) return;
         const status = setupState(state, codexStatus);
         const currentIndex = wizardSteps.indexOf(wizardStep);
         const targetIndex = wizardSteps.indexOf(status.step);
-        if (!wizardStep || (!wizardReview && !busy && targetIndex > currentIndex)
-            || (!wizardReview && targetIndex < currentIndex)) showWizardStep(status.step);
+        if (allowTransition && (!wizardStep || (!wizardReview && !busy && targetIndex > currentIndex)
+            || (!wizardReview && targetIndex < currentIndex))) showWizardStep(status.step);
         wizardCompleted = status.ready;
         document.querySelectorAll('.setup-wizard-steps [data-step]').forEach(item => {
             item.classList.toggle('is-current', item.dataset.step === wizardStep);
@@ -405,19 +406,29 @@
         try {
             const state = await Gateway.prerequisites();
             if (sequence !== refreshSequence) return snapshot;
-            await readCodexStatus(false, sequence);
-            if (sequence !== refreshSequence) return snapshot;
             snapshot = state;
+            const updateAccount = activeLayer === 'account' && !accountResetting
+                && (!passive || !busy) && observedNativeSignIn === nativeSignIn;
+            if (updateAccount) renderAccountProgress(state, state.browser.native_window?.visible === false);
+            let codexReadError = null;
+            try { await readCodexStatus(false, sequence); }
+            catch (failure) {
+                if (!(wizardMode && updateAccount)) throw failure;
+                codexReadError = failure;
+            }
+            if (sequence !== refreshSequence) return snapshot;
+            if (codexReadError) codexStatus = null;
             // Poll reads stay fresh while DOM commits wait for copy, typing and scrolling.
-            if (passive && (busy || (Gateway.automaticRefreshAllowed && !Gateway.automaticRefreshAllowed({allowLayers: true})))) return state;
+            if (passive && (busy || (Gateway.automaticRefreshAllowed && !Gateway.automaticRefreshAllowed({allowLayers: true})))) {
+                // Confirm the login step and expose Next without moving the focused login form.
+                if (wizardMode && updateAccount && activeLayer === 'account' && !busy) renderWizard(state, false);
+                return state;
+            }
             render(state);
             if (!busy) renderCodexStatus();
-            if (activeLayer === 'account' && !accountResetting && observedNativeSignIn === nativeSignIn) {
-                renderAccountProgress(state, state.browser.native_window?.visible === false);
-            }
             renderWizard(state);
             if (activeLayer === 'tools' && state.toolsReady) progress('tools-progress', I18n.t('工具连接已验证。'));
-            error('');
+            error(!passive ? codexReadError?.message || '' : '');
             if (Gateway.notifyStateChange && !passive) Gateway.notifyStateChange('readiness');
             restoreSavedConnector(state);
             return state;
@@ -454,13 +465,7 @@
     /** Enqueue once, with a command-specific UI wait and optional polling cadence; other callers keep the existing default. */
     async function browserCommand(path, body, timeoutMs, pollIntervalMs = 100) {
         const login = path === '/api/browser/login';
-        const queued = await Gateway.request(path, body || {}, login ? 30000 : undefined);
-        if (login) {
-            const seconds = Number(queued?.wait_timeout_seconds);
-            if (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 3600) {
-                timeoutMs = Math.max(timeoutMs, seconds * 1000);
-            }
-        }
+        const queued = await Gateway.request(path, body || {});
         if (path === '/api/browser/profile/reset' && queued?.id && Gateway.notifyStateChange) Gateway.notifyStateChange('profile-reset-started');
         if (queued && queued.id) {
             if (path === '/api/browser/install') {
@@ -653,7 +658,9 @@
             refreshScreenshot();
         }, activeLayer === 'tools' ? 1600 : 900);
         stateTimer = setInterval(() => {
-            if (!busy && Date.now() >= surfaceInteractionUntil) refresh({passive: true});
+            if (!busy && ((wizardMode && activeLayer === 'account') || Date.now() >= surfaceInteractionUntil)) {
+                refresh({passive: true});
+            }
         }, 5000);
     }
     function stopScreenshotLoop() {
