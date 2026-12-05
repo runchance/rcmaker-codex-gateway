@@ -106,6 +106,8 @@ final class BrowserRuntime
     private float $lastTaskCleanup = 0.0;
     private bool $autoStartAttempted = false;
     private ?int $pendingStartCommand = null;
+    /** Chrome has started, but its owner and debug endpoint have yet to be published. */
+    private ?array $pendingStartupState = null;
     /** @var array{id:int,code:string,message:string,detail:string}|null */
     private ?array $startupFailure = null;
     /** @var array{id:int,process:?resource,exit?:int}|null */
@@ -182,8 +184,9 @@ final class BrowserRuntime
         Schema::initialize();
         $state = BrowserState::state();
         $profile = (string) Config::get('gateway', 'browser_profile_dir');
-        $port = (int) ($state['debug_port'] ?? 0);
-        $pid = (int) ($state['browser_pid'] ?? 0);
+        $owner = $this->pendingStartupState ?? $state;
+        $port = (int) ($owner['debug_port'] ?? 0);
+        $pid = (int) ($owner['browser_pid'] ?? 0);
         $version = $port > 0 ? $this->devtoolsRequest($port, '/json/version') : null;
         $browserSocket = is_array($version) ? (string) ($version['webSocketDebuggerUrl'] ?? '') : '';
 
@@ -209,6 +212,7 @@ final class BrowserRuntime
 
         $this->ownedProcess = null;
         $this->pendingStartCommand = null;
+        $this->pendingStartupState = null;
         $this->startupPlan = null;
         $this->startupPageCreation = null;
         $this->chatGptTurns = [];
@@ -236,6 +240,14 @@ final class BrowserRuntime
             BrowserState::recover();
             $this->recovered = true;
         }
+        if ($this->startupFailure !== null) {
+            $this->publishStartupFailure();
+            return;
+        }
+        if ($this->pendingStartupState !== null) {
+            $this->publishStartupState();
+            return;
+        }
         $heartbeatNow = microtime(true);
         if ($heartbeatNow - $this->lastHeartbeat >= 1.0) {
             // A transient writer conflict must not abort page/control work. Start the retry
@@ -252,10 +264,6 @@ final class BrowserRuntime
         if (microtime(true) - $this->lastLoginIdentityCheck >= 5.0) {
             $this->lastLoginIdentityCheck = microtime(true);
             try { \app\gateway\model\BrowserLoginLifecycle::pollCodexIdentity(); } catch (\Throwable) {}
-        }
-        if ($this->startupFailure !== null) {
-            $this->publishStartupFailure();
-            return;
         }
         if ($this->sandboxSetup !== null) {
             $this->pollLinuxSandboxSetup();
@@ -364,11 +372,13 @@ final class BrowserRuntime
         $id = $this->pendingStartCommand;
         if ($id === null) return;
         $this->pendingStartCommand = null;
+        $unpublishedState = $this->pendingStartupState;
+        $this->pendingStartupState = null;
         $this->startupFailure = ['id' => $id, 'code' => $code, 'message' => $message, 'detail' => $this->startupStage];
         $this->startupPlan = null;
         $this->startupPageCreation = null;
-        $failedState = BrowserState::state();
         try {
+            $failedState = $unpublishedState ?? BrowserState::state();
             $pid = (int) ($failedState['browser_pid'] ?? 0);
             $port = (int) ($failedState['debug_port'] ?? 0);
             if ($pid > 0) {
@@ -391,14 +401,20 @@ final class BrowserRuntime
     private function publishStartupFailure(): void
     {
         $failure = $this->startupFailure;
-        Schema::transaction(static function () use ($failure): void {
-            BrowserState::write([
-                'status' => 'stopped', 'browser_pid' => null, 'debug_port' => null, 'network_revision' => null,
-                'active_target' => null, 'session_id' => null, 'url' => '', 'title' => '', 'tabs_json' => '[]',
-                'screenshot_sequence' => 0, 'screenshot_mime' => null, 'last_error' => $failure['code'],
-            ]);
-            BrowserState::finish($failure['id'], false, ['code' => $failure['code'], 'message' => $failure['message'], 'detail' => $failure['detail']]);
-        });
+        try {
+            Schema::transaction(static function () use ($failure): void {
+                BrowserState::write([
+                    'status' => 'stopped', 'browser_pid' => null, 'debug_port' => null, 'network_revision' => null,
+                    'active_target' => null, 'session_id' => null, 'url' => '', 'title' => '', 'tabs_json' => '[]',
+                    'screenshot_sequence' => 0, 'screenshot_mime' => null, 'last_error' => $failure['code'],
+                ]);
+                BrowserState::finish($failure['id'], false,
+                    ['code' => $failure['code'], 'message' => $failure['message'], 'detail' => $failure['detail']]);
+            }, waitForWriter: false);
+        } catch (GatewayError $error) {
+            if ($error->errorCode === 'STORAGE_BUSY') return;
+            throw $error;
+        }
         $this->startupFailure = null;
         $this->commandBusy = false;
     }
@@ -654,24 +670,28 @@ final class BrowserRuntime
                 return;
             }
             try {
-                Schema::transaction(function (): void {
+                $pending = $this->taskCdp->ready() ? $this->pendingStartCommand : null;
+                Schema::transaction(function () use ($pending): void {
                     $state = BrowserState::state();
-                    BrowserState::write([
+                    $values = [
                         'screenshot_sequence' => (int) $state['screenshot_sequence'] + 1,
                         'screenshot_mime' => 'image/jpeg',
-                    ]);
-                });
-                $this->refreshMetadata();
-                $this->refreshTabs();
-                if ($this->pendingStartCommand !== null && $this->taskCdp->ready()) {
-                    $pending = $this->pendingStartCommand;
+                    ];
+                    if ($pending !== null) $values += ['status' => 'ready', 'last_error' => null];
+                    BrowserState::write($values);
+                    if ($pending !== null) {
+                        BrowserState::finish($pending, true, ['status' => 'ready', 'target_id' => $state['active_target'],
+                            'timezone' => $this->browserTimezoneId === '' ? 'system' : $this->browserTimezoneId]);
+                    }
+                }, waitForWriter: $this->pendingStartCommand === null);
+                if ($pending !== null) {
                     $this->recordStartupStage('ready');
                     $this->pendingStartCommand = null;
                     $this->startupPlan = null;
-                    BrowserState::write(['status'=>'ready', 'last_error'=>null]);
-                    $this->finishCommand($pending, ['status' => 'ready', 'target_id' => BrowserState::state()['active_target'],
-                        'timezone' => $this->browserTimezoneId === '' ? 'system' : $this->browserTimezoneId]);
+                    $this->commandBusy = false;
                 }
+                $this->refreshMetadata();
+                $this->refreshTabs();
             } catch (\Throwable) {
             }
         }, 4.0);
@@ -1481,24 +1501,55 @@ final class BrowserRuntime
         // after the owned browser and page CDP transports can actually control this blank page.
         $launch = BrowserProcess::launch($preference, $port, $revision, 'about:blank');
         $this->ownedProcess = $launch;
-        $generation = (int) $state['surface_generation'] + 1;
-        BrowserState::write([
+        $nonce = bin2hex(random_bytes(16));
+        $this->pendingStartupState = [
             'status' => 'starting', 'browser_kind' => $launch['kind'], 'executable' => $launch['path'],
             'browser_pid' => $launch['pid'], 'debug_port' => $port, 'network_revision' => $revisionId,
-            'active_target' => null, 'session_id' => null, 'surface_generation' => $generation,
+            'active_target' => null, 'session_id' => null, 'surface_generation' => (int) $state['surface_generation'] + 1,
             'composer_suggestion_target_id' => null,
             'document_nonce' => bin2hex(random_bytes(12)), 'lease_mode' => 'manual', 'url' => '', 'title' => '',
             'tabs_json' => '[]', 'screenshot_sequence' => 0, 'screenshot_mime' => null,
-            'last_error' => null, 'owner_identity' => self::identity(), 'launch_nonce' => bin2hex(random_bytes(16)),
+            'last_error' => null, 'owner_identity' => self::identity(), 'launch_nonce' => $nonce,
             'chatgpt_json' => null, 'chatgpt_observed_at' => 0,
-        ]);
-        @unlink(self::screenshotPath());
+        ];
         $this->pendingStartCommand = $commandId;
-        $this->startDeadline = microtime(true) + (float) Config::get('gateway', 'browser_start_timeout_seconds');
-        $this->startupPageCreation = null;
+        $launchedAt = microtime(true);
+        $this->startDeadline = $launchedAt + (float) Config::get('gateway', 'browser_start_timeout_seconds');
         $this->startupPlan = ['revision'=>$revisionId, 'browser'=>$preference, 'cold_profile'=>$coldProfile,
-            'retry_count'=>0, 'launch_nonce'=>BrowserState::state()['launch_nonce'],
-            'launched_at'=>microtime(true), 'last_progress_at'=>microtime(true)];
+            'retry_count'=>0, 'launch_nonce'=>$nonce, 'launched_at'=>$launchedAt, 'last_progress_at'=>$launchedAt];
+        $this->publishStartupState();
+    }
+
+    /** Publish this exact launch when storage becomes available, then connect to its CDP endpoint. */
+    private function publishStartupState(): void
+    {
+        if (microtime(true) >= $this->startDeadline) {
+            $this->failPendingStartup('STORAGE_BUSY', '本地数据库写入繁忙，请稍后重试。');
+            return;
+        }
+        $launch = $this->ownedProcess;
+        if ($launch !== null && !OwnedRuntime::alive($launch)) {
+            $failure = BrowserProcess::startupExitError($launch);
+            $this->failPendingStartup($failure->errorCode, $failure->getMessage());
+            return;
+        }
+        try {
+            Schema::transaction(fn() => BrowserState::write($this->pendingStartupState + ['worker_heartbeat' => time()]),
+                waitForWriter: false);
+        } catch (GatewayError $error) {
+            if ($error->errorCode === 'STORAGE_BUSY') {
+                $this->startupStage = 'persisting_browser_state';
+                return;
+            }
+            $this->failPendingStartup($error->errorCode, $error->getMessage());
+            return;
+        } catch (\Throwable $error) {
+            $this->recordLoopFailure('startup_state', $error);
+            $this->failPendingStartup('BROWSER_STATE_UNAVAILABLE', '浏览器工作区状态写入失败。');
+            return;
+        }
+        $this->pendingStartupState = null;
+        @unlink(self::screenshotPath());
         $this->recordStartupStage('cdp_discovery');
         $this->tryConnect(BrowserState::state(), true);
     }

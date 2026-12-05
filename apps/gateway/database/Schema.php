@@ -824,19 +824,25 @@ final class Schema
      * BEGIN IMMEDIATE avoids read-to-write upgrades; lock failure before BEGIN is typed
      * separately from errors after the callback starts, which are never retried here.
      * @param callable $operation No network/process calls inside.
+     * @param bool $waitForWriter Disable SQLite's busy wait for a worker that will retry on its next tick.
      * @return mixed
      * @throws GatewayError STORAGE_BUSY only when no transaction body has run.
      * @throws \Throwable Original operation/commit failure; never replayed.
      */
-    public static function transaction(callable $operation): mixed
+    public static function transaction(callable $operation, bool $waitForWriter = true): mixed
     {
         $db = DB('medoo', 'sqlite');
         $begun = false;
         $started = hrtime(true);
         $acquired = null;
         $failure = null;
+        $previousBusyTimeout = null;
         try {
-            $beginStatement = self::beginWriter($db);
+            if (!$waitForWriter) {
+                $previousBusyTimeout = (int) $db->query('PRAGMA busy_timeout')->fetchColumn();
+                $db->query('PRAGMA busy_timeout=0')->closeCursor();
+            }
+            $beginStatement = self::beginWriter($db, $waitForWriter ? self::WRITER_LOCK_ATTEMPTS : 1);
             $begun = true;
             $acquired = hrtime(true);
             $beginStatement->closeCursor();
@@ -851,6 +857,9 @@ final class Schema
             }
             throw $error;
         } finally {
+            if ($previousBusyTimeout !== null) {
+                $db->query('PRAGMA busy_timeout=' . $previousBusyTimeout)->closeCursor();
+            }
             self::recordSlowTransaction($started, $acquired, $failure);
         }
     }
@@ -899,10 +908,11 @@ final class Schema
      * Acquire a writer before any callback can run. SQLite's busy handler is not a fair
      * queue, so competing workers get at most three five-second waits with jitter between
      * them. A failed BEGIN has no effects to replay; every later failure remains final.
+     * @param int $maxAttempts Number of attempts allowed by this transaction.
      * @throws GatewayError When no transaction can be acquired or the driver fails silently.
      * @throws \PDOException For non-contention errors, including an invalid nested BEGIN.
      */
-    private static function beginWriter(object $db): \PDOStatement
+    private static function beginWriter(object $db, int $maxAttempts): \PDOStatement
     {
         for ($attempt = 1; ; $attempt++) {
             try {
@@ -910,7 +920,7 @@ final class Schema
             } catch (\PDOException $error) {
                 $sqliteCode = (int) ($error->errorInfo[1] ?? 0) & 0xff;
                 if (!in_array($sqliteCode, [5, 6], true)) throw $error;
-                if ($attempt >= self::WRITER_LOCK_ATTEMPTS) {
+                if ($attempt >= $maxAttempts) {
                     throw new GatewayError('STORAGE_BUSY', '本地数据库写入繁忙，请稍后重试。', 503);
                 }
                 // Release the failed driver's exception/statement references before another
