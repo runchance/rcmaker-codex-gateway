@@ -120,7 +120,7 @@ final class StartupProgress
     }
 
     /**
-     * Describe actual migration/index milestones before browser startup can proceed.
+     * Report first-time database setup or detailed upgrade milestones before browser startup.
      * @param array $state Non-secret Schema observer facts; completion means the transaction committed.
      * @return array Framework Banner lines in the saved startup language, without database access.
      */
@@ -128,10 +128,25 @@ final class StartupProgress
     {
         $zh = GatewayPresentation::locale() === 'zh-CN';
         $seconds = number_format(max(0, (float) ($state['elapsed_seconds'] ?? 0)), 1, '.', '');
+        $phase = $state['phase'] ?? '';
+        $targetVersion = (int) ($state['to_version'] ?? 0);
+        if (($state['from_version'] ?? null) === 0) {
+            $text = match ($phase) {
+                'starting' => $zh ? '正在初始化本地数据库（结构版本 ' . $targetVersion . '）…'
+                    : 'Initializing the local database (schema version ' . $targetVersion . ')…',
+                'completed' => $zh ? '本地数据库初始化完成（' . $seconds . ' 秒）。继续准备运行环境。'
+                    : 'Local database initialized (' . $seconds . ' seconds). Continuing runtime preparation.',
+                'failed' => $zh ? '本地数据库初始化失败，本次更改已回滚。请检查磁盘空间、权限和诊断日志。'
+                    : 'Local database initialization failed. Its changes were rolled back. Check disk space, permissions and diagnostic logs.',
+                default => '',
+            };
+            return $text === '' ? [] : [['text' => $text, 'color' => $phase === 'failed' ? 'yellow' : 'cyan']];
+        }
+
         $index = (int) ($state['index'] ?? 0);
         $total = (int) ($state['indexes'] ?? 0);
-        $version = (int) ($state['from_version'] ?? 0) . ' → ' . (int) ($state['to_version'] ?? 0);
-        $text = match ($state['phase'] ?? '') {
+        $version = (int) ($state['from_version'] ?? 0) . ' → ' . $targetVersion;
+        $text = match ($phase) {
             'starting' => $zh
                 ? '正在升级本地数据库（' . $version . '）。历史数据较多时建立索引可能较慢，请保持窗口开启；完成后自动继续启动浏览器。'
                 : 'Upgrading the local database (' . $version . '). Indexing large histories may take time. Keep this window open; browser startup will continue automatically.',
@@ -145,7 +160,7 @@ final class StartupProgress
                 : 'Database upgrade did not complete; its changes were rolled back. Check disk space, permissions and diagnostic logs.',
             default => '',
         };
-        return $text === '' ? [] : [['text' => $text, 'color' => ($state['phase'] ?? '') === 'failed' ? 'yellow' : 'cyan']];
+        return $text === '' ? [] : [['text' => $text, 'color' => $phase === 'failed' ? 'yellow' : 'cyan']];
     }
 
     /** @return string Console output using the framework's color, newline and sanitization rules. */
