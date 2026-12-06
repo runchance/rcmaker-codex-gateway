@@ -2036,9 +2036,10 @@ final class TaskLedger
             $data = ['deadline_at' => (int) $turn['deadline_at'],
                 'phase' => $cooling ? 'rate_limit' : ($loading ? 'saved_chat_load' : ($steering ? 'steering_stop' : ($phase === 'send_confirmation' ? 'send_confirmation' : 'response')))];
             if ($loading || $cooling) $data += [
-                'http_status'=>$loading && (int)($observation['http_status']??0) === 403 ? 403 : 429,
+                'http_status'=>$loading ? max(0, min(599, (int) ($observation['http_status'] ?? 429))) : 429,
                 'attempt'=>max(0,min(64,(int)($observation['attempt']??0))),
                 'retry_after_seconds'=>max(1,min(86400,(int)($observation['retry_after_seconds']??30)))];
+            if ($loading && !empty($observation['limit_screen'])) $data['limit_screen'] = true;
             if ($steering) foreach (['owned', 'generation_running', 'editor_ready', 'confirmation_pending', 'stop_clicked', 'observation_failed',
                 'initial_binding_witness', 'initial_response_witness', 'token_witness', 'retained_identity_witness'] as $key) {
                 $data[$key] = isset($observation[$key]) ? (bool) $observation[$key] : null;
@@ -2048,7 +2049,7 @@ final class TaskLedger
             }
             self::eventUnlocked((string) $turn['task_id'], (string) $turn['id'], $responseId, (string) $surface['id'],
                 'browser_observation_delayed', $data);
-        });
+        }, waitForWriter: $phase !== 'saved_chat_load');
     }
 
     /**

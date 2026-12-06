@@ -21,8 +21,10 @@ final class ModelCooldown
      * Pace browser mutations after a limit, atomically across workers.
      * Returns seconds to wait, or zero for one dispatch; no lock is held while waiting.
      * Healthy traffic outside the recovery window remains concurrent.
+     * @param bool $waitForWriter Whether to wait synchronously for the SQLite writer.
+     * @throws GatewayError When the cooldown state cannot be read or claimed.
      */
-    public static function dispatchDelay(): int
+    public static function dispatchDelay(bool $waitForWriter = true): int
     {
         $row = SDB(null, 'medoo', 'sqlite')->table('gateway_model_cooldowns')->where('scope', self::SCOPE)->find();
         if ($row === false) throw new GatewayError('storage_unavailable', 'The shared rate-limit state could not be read.', 503);
@@ -40,7 +42,7 @@ final class ModelCooldown
             $write = $db->table('gateway_model_cooldowns')->where('scope', self::SCOPE)->update(['next_probe_at' => $now + 5]);
             if (!$write || $write->rowCount() !== 1) throw new GatewayError('storage_unavailable', 'The shared rate-limit state could not be saved.', 503);
             return 0;
-        });
+        }, waitForWriter: $waitForWriter);
     }
 
     /** Parse Retry-After as seconds or an HTTP date; never shorten a valid server delay. */
@@ -74,12 +76,16 @@ final class ModelCooldown
     }
 
     /**
-     * Persist one verified upstream 429 before any other task may dispatch.
+     * Persist a verified upstream limit from a tracked HTTP 429 or native conversation error view.
      * A repeated observation is idempotent. Concurrent failures share one backoff level;
      * a new failure after cooldown increases it, with a small deterministic jitter.
+     * @param string $eventKey Stable identity of the upstream limit observation.
+     * @param array $headers Tracked response headers, including any Retry-After.
+     * @param bool $waitForWriter Whether to wait synchronously for the SQLite writer.
      * @return int Absolute earliest retry time, including the server's minimum delay.
+     * @throws GatewayError When cooldown state cannot be saved.
      */
-    public static function observeRateLimit(string $eventKey, array $headers = []): int
+    public static function observeRateLimit(string $eventKey, array $headers = [], bool $waitForWriter = true): int
     {
         $key = hash('sha256', $eventKey);
         $serverDelay = self::retryAfter($headers);
@@ -102,7 +108,7 @@ final class ModelCooldown
                 : $db->table('gateway_model_cooldowns')->add(['scope' => self::SCOPE] + $values);
             if (!$write || $write->rowCount() !== 1) throw new GatewayError('storage_unavailable', 'The shared rate-limit state could not be saved.', 503);
             return $until;
-        });
+        }, waitForWriter: $waitForWriter);
     }
 
     /**

@@ -5037,7 +5037,7 @@ JS;
     }
 
     /**
-     * Detect natural history-load throttling before generic editor/stop timeouts.
+     * Detect the exact chat's history-load throttling before generic editor/stop timeouts.
      * New temporary roots and submitted messages remain outside this recovery path.
      * @param string $responseId Unsent response. @param string $sessionId Exact owned chat session.
      * @param callable():void $resume Existing readiness path, resumed only after observation/recovery.
@@ -5059,14 +5059,14 @@ JS;
             'steering'=>$ledger['chat_load']['steering'],'mode'=>$ledger['chat_load']['mode'],
             'url'=>$ledger['surface']['url'],'target_id'=>$ledger['surface']['target_id'],
             'owner_incarnation'=>$ledger['surface']['owner_incarnation'],'fencing_version'=>(int)$ledger['surface']['fencing_version'],
-            'attempt'=>0, 'not_before'=>0.0, 'failure_key'=>'', 'seen_429'=>false, 'reload_document'=>null];
+            'attempt'=>0, 'not_before'=>0.0, 'failure_key'=>'', 'seen_limit'=>false, 'reload_document'=>null];
         $this->taskSessions[$sessionId]['task_load_conversation_id'] = $ledger['chat_load']['conversation_id'];
         $this->taskSessions[$sessionId]['saved_load_wait'] = $phase;
         $this->pollSavedChatLoad($responseId, $sessionId, $phase['id'], $resume);
         return true;
     }
 
-    /** Poll readiness/verification; only an elapsed 429 cooldown may reload the exact unsent page. */
+    /** Poll readiness/verification, reloading only the owned unsent page after an observed limit and its cooldown. */
     private function pollSavedChatLoad(string $responseId, string $sessionId, string $phaseId, callable $resume): void
     {
         $phase = $this->taskSessions[$sessionId]['saved_load_wait'] ?? [];
@@ -5141,17 +5141,35 @@ JS;
                 }
                 $load = $this->taskSessions[$sessionId]['saved_chat_load'] ?? [];
                 $status = (int) ($load['status'] ?? ($snapshot['http_status'] ?? 0));
-                if ($status === 429 && ($owned || !empty($load['request_id']))) {
-                    $key = (string) ($load['request_id'] ?? ($snapshot['document_id'] . ':' . ($snapshot['load_end_ms'] ?? 0)));
+                $documentId = (string) ($snapshot['document_id'] ?? '');
+                $httpLimited = $status === 429 && ($owned || !empty($load['request_id']));
+                // A normal HTTP response can still render the native temporary-limit screen.
+                // An explicit different HTTP failure takes precedence over its page copy.
+                $pageLimited = $status < 400 && $owned && $documentId !== '' && ($snapshot['load_limited'] ?? null) === true;
+                $limited = $httpLimited || $pageLimited;
+                if ($limited) {
+                    $key = $httpLimited
+                        ? (string) ($load['request_id'] ?? ($documentId . ':' . ($snapshot['load_end_ms'] ?? 0)))
+                        : 'chat_load_page:' . $phase['target_id'] . ':' . $documentId;
                     if ($phase['failure_key'] !== $key) {
-                        $headers = isset($load['retry_after_seconds']) ? ['Retry-After'=>(string)$load['retry_after_seconds']] : [];
-                        $until = $load['cooldown_until'] ?? ModelCooldown::observeRateLimit($sessionId . ':' . $key, $headers);
+                        $headers = $httpLimited && isset($load['retry_after_seconds'])
+                            ? ['Retry-After'=>(string)$load['retry_after_seconds']] : [];
+                        $eventKey = $httpLimited ? $sessionId . ':' . $key : $key;
+                        try {
+                            $until = ($httpLimited ? ($load['cooldown_until'] ?? null) : null)
+                                ?? ModelCooldown::observeRateLimit($eventKey, $headers, waitForWriter: false);
+                        } catch (GatewayError $failure) {
+                            if ($failure->errorCode === 'STORAGE_BUSY' && $now < $phase['deadline']) $again();
+                            else $this->taskFailTurn($responseId, $failure->errorCode, $failure->getMessage());
+                            return;
+                        }
                         $delay = max(0, $until - time());
                         $phase['not_before'] = $until;
-                        $phase['failure_key'] = $key; $phase['seen_429'] = true;
+                        $phase['failure_key'] = $key;
+                        $phase['seen_limit'] = true;
                         $this->taskSessions[$sessionId]['saved_load_wait'] = $phase;
                         try { TaskLedger::observationDelayed($responseId, 'saved_chat_load',
-                            ['http_status'=>429,'retry_after_seconds'=>(int)$delay,'attempt'=>$phase['attempt']]); }
+                            ['limit_screen'=>$pageLimited,'http_status'=>$status,'retry_after_seconds'=>(int)$delay,'attempt'=>$phase['attempt']]); }
                         catch (\Throwable) { /* Diagnostics cannot cancel load recovery. */ }
                     }
                 }
@@ -5173,26 +5191,33 @@ JS;
                     return;
                 }
                 // Other explicit errors keep the existing login/deletion/error path.
-                // A stale 429 must not keep refreshing a missing conversation.
-                if (!$phase['seen_429'] || ($status >= 400 && $status !== 429)) {
+                // A stale limit must not keep refreshing a missing conversation.
+                if (!$phase['seen_limit'] || ($status >= 400 && $status !== 429)) {
                     unset($this->taskSessions[$sessionId]['saved_load_wait']);
                     $this->taskSessions[$sessionId]['saved_load_bypass'] = true;
                     $resume(); return;
                 }
                 if ($phase['reload_document'] !== null && $owned
-                    && $phase['reload_document'] !== ($snapshot['document_id'] ?? null)) {
+                    && $documentId !== '' && $phase['reload_document'] !== $documentId) {
                     $phase['reload_document'] = null;
                     $this->taskSessions[$sessionId]['saved_load_wait'] = $phase;
                 }
-                if ($now >= $phase['deadline'] || ($phase['attempt'] >= 64 && $phase['reload_document'] === null && $status === 429)) {
+                if ($now >= $phase['deadline'] || ($phase['attempt'] >= 64 && $phase['reload_document'] === null && $limited)) {
                     $this->taskFailTurn($responseId, 'CHATGPT_CHAT_LOAD_RATE_LIMITED',
                         'ChatGPT rate-limit recovery reached this turn’s waiting limit; the original chat and tool results are preserved. Please continue later.');
                     return;
                 }
-                if ($owned && $status === 429 && $now >= $phase['not_before'] && $phase['reload_document'] === null
+                if ($owned && $limited && $documentId !== '' && $now >= $phase['not_before'] && $phase['reload_document'] === null
                     && ($snapshot['generation_running'] ?? null) === false) {
-                    if (ModelCooldown::dispatchDelay() > 0) { $again(); return; }
-                    $phase['attempt']++; $phase['reload_document'] = (string) $snapshot['document_id'];
+                    try { $delay = ModelCooldown::dispatchDelay(waitForWriter: false); }
+                    catch (GatewayError $failure) {
+                        if ($failure->errorCode === 'STORAGE_BUSY') $again();
+                        else $this->taskFailTurn($responseId, $failure->errorCode, $failure->getMessage());
+                        return;
+                    }
+                    if ($delay > 0) { $again(); return; }
+                    $phase['attempt']++;
+                    $phase['reload_document'] = $documentId;
                     $this->taskSessions[$sessionId]['saved_load_wait'] = $phase;
                     $this->taskCdp->send('Page.reload', ['ignoreCache'=>false], $sessionId, fn() => $again(), 15.0);
                     return;

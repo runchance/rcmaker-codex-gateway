@@ -218,19 +218,43 @@ JS;
     }
 
     /**
-     * Read saved-chat readiness and the latest natural load status, never message text or credentials.
+     * Read saved-chat readiness, its natural load status and its native limit screen.
      * @param string $conversationId Task's pinned UUID. @return string Read-only DOM expression.
      */
     public static function savedChatLoadExpression(string $conversationId): string
     {
         $paths = json_encode(['/backend-api/conversation/' . $conversationId,
             '/backend-api/conversations/' . $conversationId], JSON_THROW_ON_ERROR);
-        return '(()=>{const b=eval(' . json_encode(self::baselineExpression(), JSON_THROW_ON_ERROR) . ');'
-            . 'const paths=' . $paths . ';const last=performance.getEntriesByType("resource").filter(e=>{'
-            . 'try{const u=new URL(e.name);return u.origin===location.origin&&paths.includes(u.pathname);}catch{return false;}'
-            . '}).sort((a,b)=>a.startTime-b.startTime).at(-1);return {url:b.url,editor_ready:b.editor_ready,'
-            . 'generation_running:b.generation_running,document_id:String(performance.timeOrigin),'
-            . 'http_status:last?.responseStatus||0,load_end_ms:last?.responseEnd||0};})()';
+        return self::wrap(str_replace('__CHAT_HISTORY_PATHS__', $paths, <<<'JS'
+const historyPaths=__CHAT_HISTORY_PATHS__;
+const latestHistoryLoad=performance.getEntriesByType('resource').filter(entry=>{
+    try {
+        const url=new URL(entry.name);
+        return url.origin===location.origin&&historyPaths.includes(url.pathname);
+    } catch (_) { return false; }
+}).sort((a,b)=>a.startTime-b.startTime).at(-1);
+const editorReady=!!visibleOne(COMPOSER),generationRunning=!!generationStop();
+const main=document.querySelector('main');
+let loadLimited=false;
+if(main&&document.readyState==='complete'&&!editorReady&&!generationRunning
+    &&!document.querySelector(USER+','+ASSISTANT+',[data-message-author-role]')&&!generationStopConfirmation().present){
+    // The site's conversation error view has its own retry control, outside messages.
+    const label=el=>String(el.innerText||el.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim();
+    const retries=[...main.querySelectorAll('button')].filter(button=>modelRendered(button)&&!button.disabled
+        &&button.getAttribute('aria-disabled')!=='true'&&/^(Try again|Retry|再试一次|重试)$/i.test(label(button)));
+    if(retries.length===1){
+        const action=label(retries[0]);
+        const notice=/^(?:A temporary limit is preventing this chat from loading\. Try again later\.?|由于受到临时限制[，,]此聊天暂时无法加载[。.]\s*请稍后重试[。.]?)$/i;
+        for(let node=retries[0].parentElement;node&&node!==main;node=node.parentElement){
+            const text=label(node);
+            if(text.endsWith(action)&&notice.test(text.slice(0,-action.length).trim())){loadLimited=true;break;}
+        }
+    }
+}
+return {url:String(location.href||''),editor_ready:editorReady,generation_running:generationRunning,
+    document_id:String(performance.timeOrigin),http_status:latestHistoryLoad?.responseStatus||0,
+    load_end_ms:latestHistoryLoad?.responseEnd||0,load_limited:loadLimited};
+JS));
     }
 
     /** Recognize ChatGPT's explicit Cloudflare backend challenge without guessing from page text. */
