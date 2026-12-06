@@ -58,7 +58,21 @@ final class TaskMaintenance
         if ($response === false) throw new GatewayError('storage_unavailable', 'Response activity could not be read.', 503);
         if (is_array($response)) return true;
         return DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE (' . self::WORKING . ') LIMIT 1')
-            ->fetchColumn() !== false;
+            ->fetchAll(\PDO::FETCH_COLUMN) !== [];
+    }
+
+    /** Attempt physical WAL reclamation only between task, browser and network operations. */
+    public static function reclaimCheckpointedWal(int $dataVersion): void
+    {
+        $pending = DB('medoo', 'sqlite')->query("SELECT
+            EXISTS(SELECT 1 FROM gateway_browser_commands WHERE status IN ('queued','running'))
+            OR EXISTS(SELECT 1 FROM gateway_browser_surfaces WHERE status IN ('attaching','busy'))
+            OR EXISTS(SELECT 1 FROM gateway_network_tests WHERE status IN ('queued','running'))
+            OR EXISTS(SELECT 1 FROM gateway_subagent_slots WHERE status='held')")->fetchAll(\PDO::FETCH_COLUMN);
+        if ((int) $pending[0] !== 0 || self::hasActiveWork()) return;
+        // The activity queries run outside the guard. A new admission either has the shared
+        // lock or has committed, which changes the checkpoint's connection-local data version.
+        self::tryReclamation(static fn(): bool => Schema::truncateCheckpointedWal($dataVersion));
     }
 
     /** @return bool True when an explicit deletion already owns this idle task's records. */
@@ -169,10 +183,10 @@ final class TaskMaintenance
     }
 
     /**
-     * Reclaim one proven orphan without racing attachment publication or response admission.
-     * Only final metadata rechecks and file removal belong here; history scans run beforehand.
+     * Reclaim storage without racing attachment publication or response admission.
+     * Only short final rechecks and reclamation belong here; history scans run beforehand.
      * Optional cleanup cannot wait seconds for SQLite while holding the admission guard.
-     * @param callable():bool $operation Whether the guarded orphan was actually removed.
+     * @param callable():bool $operation Whether the guarded reclamation succeeded.
      * @return bool|null Null when an admission/cleanup already holds the existing guard.
      * @throws GatewayError STORAGE_BUSY before deletion when another SQLite writer owns storage.
      */

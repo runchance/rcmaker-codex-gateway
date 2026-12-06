@@ -14,9 +14,10 @@ final class OwnedRuntime
     /**
      * Give a Windows runtime a project-unique image name, keeping its signed bytes and DLL directory.
      * The name also identifies detached children after a root crash. Unix uses a private process group.
+     * @param array<string,?string>|null $verifiedHashes Hashes relative to the verified Chrome executable directory.
      * @throws RuntimeException when a verified private copy cannot be prepared.
      */
-    public static function executable(string $source, string $scope, string $role): string
+    public static function executable(string $source, string $scope, string $role, ?array $verifiedHashes = null): string
     {
         $source = realpath($source) ?: throw new RuntimeException('Runtime executable missing.');
         $scope = realpath($scope) ?: throw new RuntimeException('Runtime scope missing.');
@@ -33,16 +34,12 @@ final class OwnedRuntime
         $lock = fopen($target . '.lock', 'c');
         if ($lock === false || !flock($lock, LOCK_EX)) throw new RuntimeException('Runtime copy lock unavailable.');
         try {
-            $hash = hash_file('sha256', $source);
+            $executable = basename($source);
+            $hash = self::sourceHash($source, $executable, $verifiedHashes);
             if (str_contains($role, 'chrome')) {
-                self::copyResources(dirname($source), $directory, basename($source));
+                self::copyResources(dirname($source), $directory, $executable, $verifiedHashes);
             }
-            if (is_file($target) && hash_equals($hash, hash_file('sha256', $target))) return $target;
-            $temp = $target . '.part-' . bin2hex(random_bytes(6));
-            if (!copy($source, $temp) || !hash_equals($hash, hash_file('sha256', $temp)) || !rename($temp, $target)) {
-                @unlink($temp);
-                throw new RuntimeException('Cannot prepare private runtime executable.');
-            }
+            self::copyVerifiedFile($source, $target, $hash);
             return $target;
         } finally {
             flock($lock, LOCK_UN);
@@ -51,20 +48,49 @@ final class OwnedRuntime
     }
 
     /** Copy immutable browser resources into its private launch directory; never write through a vendor hardlink. */
-    private static function copyResources(string $source, string $destination, string $executable): void
+    private static function copyResources(string $source, string $destination, string $executable, ?array $verifiedHashes): void
     {
+        unset($verifiedHashes[$executable]);
         $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($source, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::SELF_FIRST);
         foreach ($iterator as $item) {
-            $relative = substr($item->getPathname(), strlen($source) + 1);
+            $relative = str_replace('\\', '/', substr($item->getPathname(), strlen($source) + 1));
             if ($relative === $executable || str_starts_with(basename($relative), 'rcmaker-')) continue;
             if ($item->isLink()) throw new RuntimeException('Unexpected link in Windows browser runtime.');
-            $target = $destination . DIRECTORY_SEPARATOR . $relative;
+            $target = $destination . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative);
             if ($item->isDir()) {
                 if (!is_dir($target) && !mkdir($target, 0700, true) && !is_dir($target)) throw new RuntimeException('Cannot prepare runtime resources.');
-            } elseif (!is_file($target) || !hash_equals(hash_file('sha256', $item->getPathname()), hash_file('sha256', $target))) {
-                // Copies preserve the vendor tree even if a later runtime writes beside its executable.
-                if (!copy($item->getPathname(), $target)) throw new RuntimeException('Cannot copy runtime resources.');
+                if (is_link($target) || !self::inside(realpath($target) ?: '', $destination)) {
+                    throw new RuntimeException('Private runtime resource directory escaped scope.');
+                }
+                continue;
             }
+            $path = $item->getPathname();
+            self::copyVerifiedFile($path, $target, self::sourceHash($path, $relative, $verifiedHashes));
+            unset($verifiedHashes[$relative]);
+        }
+        if ($verifiedHashes !== null && $verifiedHashes !== []) {
+            throw new RuntimeException('Verified runtime resources changed before launch.');
+        }
+    }
+
+    private static function sourceHash(string $source, string $relative, ?array $verifiedHashes): string
+    {
+        $hash = $verifiedHashes === null ? @hash_file('sha256', $source) : ($verifiedHashes[$relative] ?? null);
+        if (!is_string($hash)) throw new RuntimeException('Cannot verify private runtime source.');
+        return $hash;
+    }
+
+    private static function copyVerifiedFile(string $source, string $target, string $expectedHash): void
+    {
+        if (is_link($target)) throw new RuntimeException('Unexpected link in private runtime files.');
+        $existing = is_file($target) ? @hash_file('sha256', $target) : false;
+        if (is_string($existing) && hash_equals($expectedHash, $existing)) return;
+
+        $temp = $target . '.part-' . bin2hex(random_bytes(6));
+        $copied = @copy($source, $temp) ? @hash_file('sha256', $temp) : false;
+        if (!is_string($copied) || !hash_equals($expectedHash, $copied) || !@rename($temp, $target)) {
+            @unlink($temp);
+            throw new RuntimeException('Cannot prepare verified private runtime file.');
         }
     }
 
@@ -75,9 +101,9 @@ final class OwnedRuntime
     }
 
     /** @return array{process:resource,control:resource,pid:int,guardian_pid:int,path:string} */
-    public static function launch(array $command, array $environment, string $scope, string $role, string $log): array
+    public static function launch(array $command, array $environment, string $scope, string $role, string $log, ?array $verifiedHashes = null): array
     {
-        $command[0] = self::executable((string) $command[0], $scope, $role);
+        $command[0] = self::executable((string) $command[0], $scope, $role, $verifiedHashes);
         $listener = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
         if ($listener === false) throw new RuntimeException('Runtime control channel unavailable.');
         $token = bin2hex(random_bytes(32));

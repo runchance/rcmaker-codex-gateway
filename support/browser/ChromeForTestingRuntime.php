@@ -91,7 +91,8 @@ final class ChromeForTestingRuntime
             || !is_string($data['integrity_sha256'] ?? null)
             || !preg_match('/\A[a-f0-9]{64}\z/', $data['integrity_sha256'])) return null;
         $relative = self::safeRelative((string) $data['executable']);
-        if ($relative === null) return null;
+        $versionPrefix = 'stable/' . $data['version'] . '/';
+        if ($relative === null || !str_starts_with($relative, $versionPrefix)) return null;
         $path = rtrim($root, '\\/') . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative);
         if (!is_file($path) || (PHP_OS_FAMILY !== 'Windows' && !is_executable($path))) return null;
         $integrityRelative = self::safeRelative((string) $data['integrity_manifest']);
@@ -99,8 +100,9 @@ final class ChromeForTestingRuntime
         if ($integrityRelative !== $expectedIntegrity) return null;
         $versionRoot = rtrim($root, '\\/') . DIRECTORY_SEPARATOR . 'stable' . DIRECTORY_SEPARATOR . $data['version'];
         $unixPermissions = PHP_OS_FAMILY !== 'Windows' && ($platform['os'] ?? '') !== 'windows';
-        if (!self::verifyIntegrity($versionRoot, (string) $data['integrity_sha256'], $unixPermissions)) return null;
-        return self::browserRecord($data, $path);
+        $entries = self::verifiedIntegrity($versionRoot, (string) $data['integrity_sha256'], $unixPermissions);
+        if ($entries === null) return null;
+        return self::browserRecord($data, $path, substr($relative, strlen($versionPrefix)), $entries);
     }
 
     /** Ensure a Runtime exists, installing Stable only when no valid local Runtime is present. */
@@ -257,7 +259,7 @@ final class ChromeForTestingRuntime
                 if (!$validation['ok'] || (isset($validation['version']) && $validation['version'] !== $selected['version'])) {
                     self::fail('BROWSER_RUNTIME_VALIDATE_FAILED', 'Chrome for Testing Runtime 校验失败：' . $validation['detail'], $platform, 'validating');
                 }
-                $integrityHash = self::writeIntegrity($tempRoot, $platform);
+                $integrity = self::writeIntegrity($tempRoot, $platform);
                 if (is_dir($versionRoot)) {
                     self::makeRuntimeWritable($versionRoot, $platform);
                     self::removeTree($versionRoot, $root);
@@ -265,19 +267,20 @@ final class ChromeForTestingRuntime
                 self::publishVerifiedRuntime($tempRoot, $versionRoot, $platform, $progress);
                 $relativeWithinTemp = substr($executable, strlen(rtrim($tempRoot, '\\/')) + 1);
                 $finalExecutable = $versionRoot . DIRECTORY_SEPARATOR . $relativeWithinTemp;
-                $relative = 'stable/' . $selected['version'] . '/' . str_replace('\\', '/', $relativeWithinTemp);
+                $relativeWithinVersion = str_replace('\\', '/', $relativeWithinTemp);
+                $relative = 'stable/' . $selected['version'] . '/' . $relativeWithinVersion;
                 self::sealRuntimePermissions($versionRoot, $platform);
                 $installed = [
                     'provider' => self::PROVIDER, 'channel' => self::CHANNEL, 'version' => $selected['version'],
                     'platform' => $selected['platform'], 'executable' => $relative, 'download_url' => $selected['url'], 'installed_at' => time(),
                     'integrity_manifest' => 'stable/' . $selected['version'] . '/' . self::INTEGRITY_FILE,
-                    'integrity_sha256' => $integrityHash,
+                    'integrity_sha256' => $integrity['sha256'],
                 ];
                 self::writeInstalled($root, $installed, $platform);
                 @unlink($archive);
                 self::emit($progress, ['stage' => 'installed', 'version' => $selected['version']] + $platform);
                 self::log('installed version=' . $selected['version'] . ' executable=' . $relative, $platform);
-                return self::browserRecord($installed, $finalExecutable);
+                return self::browserRecord($installed, $finalExecutable, $relativeWithinVersion, $integrity['entries']);
             } finally {
                 if (is_dir($tempRoot)) self::removeTree($tempRoot, $root);
             }
@@ -561,8 +564,11 @@ final class ChromeForTestingRuntime
             . ' 请确认安装目录可写，且浏览器文件未被其他程序持续占用。', $platform, 'installing');
     }
 
-    /** Write a deterministic hash manifest before the version directory becomes immutable. */
-    private static function writeIntegrity(string $versionRoot, array $platform): string
+    /**
+     * Write a deterministic hash manifest before the version directory becomes immutable.
+     * @return array{sha256:string,entries:array<string,array>}
+     */
+    private static function writeIntegrity(string $versionRoot, array $platform): array
     {
         $unixPermissions = PHP_OS_FAMILY !== 'Windows';
         $entries = self::integrityEntries($versionRoot, $unixPermissions);
@@ -573,34 +579,34 @@ final class ChromeForTestingRuntime
         if (@file_put_contents($path, $json, LOCK_EX) !== strlen($json)) {
             self::fail('BROWSER_RUNTIME_INTEGRITY_FAILED', '无法保存浏览器 Runtime 完整性清单。', $platform, 'integrity');
         }
-        return hash('sha256', $json);
+        return ['sha256' => hash('sha256', $json), 'entries' => $entries];
     }
 
     /**
-     * Verify all bytes/links and, for Unix schema 2, executable intent before a Runtime is reused.
+     * Return the verified files/links and, for Unix schema 2, executable intent before reuse.
      * Permission repair can ignore current mode only after the hashed manifest and all file bytes agree.
      */
-    private static function verifyIntegrity(string $versionRoot, string $expectedHash, bool $requireUnixPermissions = false, bool $checkPermissions = true): bool
+    private static function verifiedIntegrity(string $versionRoot, string $expectedHash, bool $requireUnixPermissions = false, bool $checkPermissions = true): ?array
     {
         $path = rtrim($versionRoot, '\\/') . DIRECTORY_SEPARATOR . self::INTEGRITY_FILE;
         $raw = @file_get_contents($path);
-        if (!is_string($raw) || strlen($raw) > 32 * 1024 * 1024 || !hash_equals($expectedHash, hash('sha256', $raw))) return false;
-        try { $data = json_decode($raw, true, 64, JSON_THROW_ON_ERROR); } catch (\Throwable) { return false; }
-        if (!is_array($data) || !in_array($data['schema'] ?? null, [1, 2], true) || !is_array($data['files'] ?? null)) return false;
-        if ($requireUnixPermissions && $data['schema'] !== 2) return false;
+        if (!is_string($raw) || strlen($raw) > 32 * 1024 * 1024 || !hash_equals($expectedHash, hash('sha256', $raw))) return null;
+        try { $data = json_decode($raw, true, 64, JSON_THROW_ON_ERROR); } catch (\Throwable) { return null; }
+        if (!is_array($data) || !in_array($data['schema'] ?? null, [1, 2], true) || !is_array($data['files'] ?? null)) return null;
+        if ($requireUnixPermissions && $data['schema'] !== 2) return null;
         $expected = $data['files'];
         if ($data['schema'] === 2) {
             foreach ($expected as &$entry) {
-                if (!is_array($entry)) return false;
+                if (!is_array($entry)) return null;
                 if (($entry['type'] ?? '') === 'file') {
-                    if (!is_bool($entry['executable'] ?? null)) return false;
+                    if (!is_bool($entry['executable'] ?? null)) return null;
                     if (!$checkPermissions) unset($entry['executable']);
                 }
             }
             unset($entry);
         }
         $actual = self::integrityEntries($versionRoot, $data['schema'] === 2 && $checkPermissions);
-        return $actual !== null && $actual === $expected;
+        return $actual === $expected ? $actual : null;
     }
 
     /** @return array<string,array>|null Content records, optionally binding each regular file's executable intent. */
@@ -690,7 +696,7 @@ final class ChromeForTestingRuntime
                 || ($data['integrity_manifest'] ?? '') !== 'stable/' . $data['version'] . '/' . self::INTEGRITY_FILE
                 || !is_string($data['integrity_sha256'] ?? null)
                 || !preg_match('/\A[a-f0-9]{64}\z/', $data['integrity_sha256'])
-                || !self::verifyIntegrity($versionRoot, $data['integrity_sha256'], false, false)) return false;
+                || self::verifiedIntegrity($versionRoot, $data['integrity_sha256'], false, false) === null) return false;
             $integrityPath = $versionRoot . DIRECTORY_SEPARATOR . self::INTEGRITY_FILE;
             $integrity = json_decode((string) file_get_contents($integrityPath), true, 64, JSON_THROW_ON_ERROR);
             $legacy = $integrity['schema'] === 1;
@@ -709,7 +715,7 @@ final class ChromeForTestingRuntime
                         self::fail('BROWSER_RUNTIME_PERMISSIONS_FAILED', '无法迁移浏览器权限清单。', $platform, 'permissions');
                     }
                     clearstatcache();
-                    $data['integrity_sha256'] = self::writeIntegrity($versionRoot, $platform);
+                    $data['integrity_sha256'] = self::writeIntegrity($versionRoot, $platform)['sha256'];
                 }
             } finally {
                 clearstatcache();
@@ -717,7 +723,7 @@ final class ChromeForTestingRuntime
             }
             if ($legacy) self::writeInstalled($root, $data, $platform);
             clearstatcache();
-            return self::verifyIntegrity($versionRoot, $data['integrity_sha256'], true);
+            return self::verifiedIntegrity($versionRoot, $data['integrity_sha256'], true) !== null;
         }
         self::sealRuntimePermissions($versionRoot, $platform);
         return true;
@@ -830,10 +836,23 @@ final class ChromeForTestingRuntime
         }
     }
 
-    private static function browserRecord(array $data, string $path): array
+    private static function browserRecord(array $data, string $path, string $relativeExecutable, array $entries): array
     {
-        return ['id' => 'bundled', 'kind' => 'chrome', 'label' => 'Chrome for Testing', 'path' => $path,
+        $record = ['id' => 'bundled', 'kind' => 'chrome', 'label' => 'Chrome for Testing', 'path' => $path,
             'provider' => 'bundled', 'version' => (string) $data['version']];
+        if (PHP_OS_FAMILY !== 'Windows') return $record;
+
+        // Hand off hashes from this verification only. OwnedRuntime still verifies the actual
+        // launch directory, including any file that it needs to copy again.
+        $directory = dirname($relativeExecutable);
+        $prefix = $directory === '.' ? '' : $directory . '/';
+        $hashes = [];
+        foreach ($entries as $relative => $entry) {
+            if (!str_starts_with($relative, $prefix)) continue;
+            $file = substr($relative, strlen($prefix));
+            if (!str_starts_with(basename($file), 'rcmaker-')) $hashes[$file] = $entry['sha256'] ?? null;
+        }
+        return $record + ['verified_launch_hashes' => $hashes];
     }
 
     private static function root(): string

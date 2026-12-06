@@ -138,7 +138,8 @@ final class BrowserProcess
         $environment = self::privateEnvironment($home, $cache, $temp);
         try {
             $owned = \support\process\OwnedRuntime::launch($args, $environment,
-                (string) Config::get('gateway', 'browser_runtime_dir'), 'chrome', $stderrTarget);
+                (string) Config::get('gateway', 'browser_runtime_dir'), 'chrome', $stderrTarget,
+                $browser['verified_launch_hashes'] ?? null);
         } catch (\RuntimeException $error) {
             throw match ($error->getCode()) {
                 \support\process\OwnedRuntime::LAUNCH_ACK_TIMEOUT =>

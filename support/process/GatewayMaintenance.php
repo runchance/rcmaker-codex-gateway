@@ -8,11 +8,16 @@ use app\gateway\model\TaskLedger;
 use app\gateway\model\CodexIntegration;
 use app\gateway\model\GatewayError;
 use app\gateway\model\SubagentCapacity;
+use RC\Config;
 
 /** Independent storage worker for explicit cleanup batches, empty reservations and nonblocking WAL checkpoints. */
 final class GatewayMaintenance
 {
+    private const WAL_RECLAIM_BYTES = 64 * 1024 * 1024;
+    private const WAL_RECLAIM_INTERVAL_SECONDS = 15;
+
     private bool $compressionChecked = false;
+    private float $nextWalReclaimAt = 0;
     /** @param string $type Framework runtime. @param mixed $worker Owning worker. @param string $timer Framework timer class. */
     public function __construct($type, $worker, $timer)
     {
@@ -27,12 +32,7 @@ final class GatewayMaintenance
                 } catch (\Throwable) { /* Startup storage may still be initializing; retry in this isolated worker. */ }
             }
             try {
-                // No writer transaction or cleanup admission lock surrounds this work.
-                // PASSIVE skips contended pages; never switch to FULL/RESTART/TRUNCATE.
-                $checkpoint = Schema::checkpointWal();
-                if ($checkpoint['busy'] === 0 && $checkpoint['frames'] === $checkpoint['checkpointed']) {
-                    Schema::reclaimFreePages();
-                }
+                $this->maintainWal();
             } catch (\Throwable) {
                 // Keep durable WAL records for the next tick or worker restart.
             }
@@ -61,5 +61,29 @@ final class GatewayMaintenance
                 // Durable candidates survive retries/restarts; never log task content or credentials.
             }
         });
+    }
+
+    private function maintainWal(): void
+    {
+        $observeWrites = false;
+        $now = hrtime(true) / 1e9;
+        if ($now >= $this->nextWalReclaimAt) {
+            $this->nextWalReclaimAt = $now + self::WAL_RECLAIM_INTERVAL_SECONDS;
+            $wal = (string) Config::get('gateway', 'database_file') . '-wal';
+            clearstatcache(true, $wal);
+            $bytes = @filesize($wal);
+            $observeWrites = $bytes !== false && $bytes >= self::WAL_RECLAIM_BYTES;
+        }
+        // Write-back continues during active work without an admission lock.
+        $checkpoint = Schema::checkpointWal($observeWrites);
+        if ($checkpoint['busy'] !== 0 || $checkpoint['frames'] < 0
+            || $checkpoint['frames'] !== $checkpoint['checkpointed']) return;
+        try {
+            if ($checkpoint['data_version'] !== null) {
+                TaskMaintenance::reclaimCheckpointedWal($checkpoint['data_version']);
+            }
+        } finally {
+            Schema::reclaimFreePages();
+        }
     }
 }

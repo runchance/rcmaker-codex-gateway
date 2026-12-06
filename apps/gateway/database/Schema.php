@@ -749,17 +749,32 @@ final class Schema
      * PASSIVE never waits for active readers/writers or forces their snapshots to end.
      * A busy or partial result is normal and is retried by the next maintenance tick.
      * Disk I/O can still take time, so never call this from an API/browser transaction.
-     * @return array{busy:int,frames:int,checkpointed:int} SQLite checkpoint progress, without content.
+     * @param bool $observeWrites Capture the connection's data version before an idle reclamation attempt.
+     * @return array{busy:int,frames:int,checkpointed:int,data_version:?int} Checkpoint progress and optional write fence.
      * @throws \Throwable On initialization or storage failure; committed WAL remains authoritative.
      */
-    public static function checkpointWal(): array
+    public static function checkpointWal(bool $observeWrites = false): array
     {
         self::initialize();
-        $rows = DB('medoo', 'sqlite')->query('PRAGMA wal_checkpoint(PASSIVE)')->fetchAll(\PDO::FETCH_NUM);
+        $db = DB('medoo', 'sqlite');
+        $version = $observeWrites ? (int) $db->query('PRAGMA data_version')->fetchAll(\PDO::FETCH_COLUMN)[0] : null;
+        $rows = $db->query('PRAGMA wal_checkpoint(PASSIVE)')->fetchAll(\PDO::FETCH_NUM);
         if (!isset($rows[0]) || count($rows[0]) !== 3) {
             throw new GatewayError('STORAGE_UNAVAILABLE', '本地数据库不可用，请检查磁盘空间、写入权限或文件占用。', 503);
         }
-        return ['busy' => (int) $rows[0][0], 'frames' => (int) $rows[0][1], 'checkpointed' => (int) $rows[0][2]];
+        return ['busy' => (int) $rows[0][0], 'frames' => (int) $rows[0][1], 'checkpointed' => (int) $rows[0][2],
+            'data_version' => $version];
+    }
+
+    /** Reclaim a fully checkpointed WAL under the maintenance admission guard and its zero busy timeout. */
+    public static function truncateCheckpointedWal(int $dataVersion): bool
+    {
+        $db = DB('medoo', 'sqlite');
+        if ((int) $db->query('PRAGMA data_version')->fetchAll(\PDO::FETCH_COLUMN)[0] !== $dataVersion) return false;
+        // SQLite acquires the writer and WAL reader locks itself. A competing connection simply
+        // defers the reset to another tick. Only the SQLite engine may truncate the file.
+        $rows = $db->query('PRAGMA wal_checkpoint(TRUNCATE)')->fetchAll(\PDO::FETCH_NUM);
+        return isset($rows[0]) && array_map('intval', $rows[0]) === [0, 0, 0];
     }
 
     /**
