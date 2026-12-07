@@ -1140,6 +1140,36 @@ return {ready:true,code:null};
 JS));
     }
 
+    /**
+     * Verify an idle, unchanged draft before extending a disabled Send wait or leaving it.
+     * @param string $expected Text already inserted for this turn.
+     * @param bool $withConnector Compare after removing the expected type of native pill.
+     * @return string Read-only expression returning document identity and booleans, never draft text.
+     */
+    public static function preparedSendDraftExpression(string $expected, bool $withConnector): string
+    {
+        return self::wrap(strtr(<<<'JS'
+const documentId=performance.timeOrigin;
+const state={url:String(location.href),document_id:Number.isFinite(documentId)&&documentId>0?String(documentId):'',
+    matched:false,ready:false};
+const editors=[...document.querySelectorAll(COMPOSER)].filter(visible);
+if(editors.length!==1||generationStop()||generationStopConfirmation().present
+    ||visibleOne('[aria-modal="true"]'))return state;
+const composer=editors[0];
+if(composer.disabled||composer.readOnly||composer.getAttribute('aria-disabled')==='true'
+    ||composer.closest('[inert]')||(!composer.isContentEditable&&!('value'in composer)))return state;
+const buttons=composerSendButtons(composer);
+if(buttons.length!==1)return state;
+__DRAFT_TEXT__
+const expected=__EXPECTED__.replace(/\u00a0/g,' ');
+const button=buttons[0];
+state.matched=expected.trim()!==''&&text===expected;
+state.ready=state.matched&&!button.matches(':disabled')&&button.getAttribute('aria-disabled')!=='true'&&!button.closest('[inert]');
+return state;
+JS, ['__DRAFT_TEXT__'=>$withConnector ? self::CONNECTOR_PROMPT_SCRIPT : 'const text=composerText(composer);',
+            '__EXPECTED__'=>json_encode($expected, JSON_THROW_ON_ERROR)]));
+    }
+
     /** Follow the newest visible ChatGPT turn only through its uniquely named scroll control. */
     public static function followLatestMessageExpression(): string
     {

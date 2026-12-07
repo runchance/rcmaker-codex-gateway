@@ -55,6 +55,8 @@ final class BrowserRuntime
     /** Fresh Temporary Chat pages can expose the composer before the model picker hydrates. */
     private const TASK_MODEL_CONTROL_READY_SECONDS = 30.0;
     private const TASK_SEND_READY_SECONDS = 60.0;
+    /** An intact draft can wait longer for the browser to finish loading its chat history. */
+    private const TASK_SEND_DISABLED_GRACE_SECONDS = 120.0;
     /** App catalog loading and native selection rendering are asynchronous, within the turn deadline. */
     private const TASK_CONNECTOR_READY_SECONDS = 60.0;
     /** A live update may keep its original mention while the source response and catalog settle. */
@@ -8085,73 +8087,121 @@ JS;
             });
     }
 
-    /** Wait within one preparation budget; callbacks and timers stay on their original document and generation. */
-    private function waitTaskSendReady(string $responseId, float $deadline, ?array $owner = null): void
+    /**
+     * Observe Send until it settles twice on the owning document and generation.
+     * A still-disabled control can keep a verified unsent text draft waiting once.
+     */
+    private function waitTaskSendReady(string $responseId, float $deadline, ?array $owner = null,
+        ?string $graceDocument = null, bool $settled = false): void
     {
         $turn = $this->chatGptTurns[$responseId] ?? null;
-        if (!is_array($turn)) return;
+        $owner ??= $this->modelReadbackOwner($responseId);
+        if (!is_array($turn) || $owner === null || $this->modelReadbackOwner($responseId) !== $owner) return;
         $steering = !empty($turn['steering_send_marker']) && empty($turn['continuation_sending']);
-        if ($steering) $deadline = (float) $turn['deadline'];
-        if ($this->deferTaskCooldown($responseId,
-            fn() => $this->waitTaskSendReady($responseId, min((float)$turn['deadline'], microtime(true) + 120), $owner))) return;
-        $keys = array_flip(['surface_id', 'target_id', 'session_id', 'document_nonce', 'owner_incarnation',
-            'fencing_version', 'logical_response_id', 'transport_transaction_id', 'transport_stage_sent', 'transport_stage_acked']);
-        $owner ??= array_intersect_key($turn, $keys);
-        if (array_intersect_key($turn, $keys) !== $owner) return;
-        $this->evaluateTask($responseId, WebModelPage::sendReadinessExpression($steering), function ($error, $state) use ($responseId, $deadline, $keys, $owner): void {
-            $current = $this->chatGptTurns[$responseId] ?? null;
-            if (!is_array($current) || array_intersect_key($current, $keys) !== $owner) return;
-            if ($error === null && is_array($state) && !empty($state['ready']) && microtime(true) < $deadline) {
-                Timer::add(0.25, fn() => $this->verifySettledTaskSend($responseId, $deadline, $owner), null, false);
-                return;
-            }
-            if (microtime(true) < $deadline) {
-                Timer::add(0.25, fn() => $this->waitTaskSendReady($responseId, $deadline, $owner), null, false);
-                return;
-            }
-            $code = is_array($state) ? (string) ($state['code'] ?? 'CHATGPT_SEND_NOT_READY') : 'CHATGPT_SEND_NOT_READY';
-            $this->taskFailTurn($responseId, $code, 'ChatGPT 发送控件在限定时间内未进入可点击状态。');
-        }, min(15.0, max(0.1, $deadline - microtime(true))));
-    }
-
-    /** Re-check the settled composer using the same preparation budget and original page ownership. */
-    private function verifySettledTaskSend(string $responseId, float $deadline, ?array $owner = null): void
-    {
-        $turn = $this->chatGptTurns[$responseId] ?? null;
-        if (!is_array($turn)) return;
-        $keys = array_flip(['surface_id', 'target_id', 'session_id', 'document_nonce', 'owner_incarnation',
-            'fencing_version', 'logical_response_id', 'transport_transaction_id', 'transport_stage_sent', 'transport_stage_acked']);
-        $owner ??= array_intersect_key($turn, $keys);
-        if (array_intersect_key($turn, $keys) !== $owner) return;
-        $steering = !empty($turn['steering_send_marker']) && empty($turn['continuation_sending']);
+        $deadline = $steering ? (float) $turn['deadline'] : min($deadline, (float) $turn['deadline']);
+        if ($this->deferTaskCooldown($responseId, fn() => $this->waitTaskSendReady($responseId,
+            min((float) $turn['deadline'], $graceDocument === null ? microtime(true) + 120 : $deadline),
+            $owner, $graceDocument))) return;
         $this->evaluateTask($responseId, WebModelPage::sendReadinessExpression($steering),
-            function ($readyError, $ready) use ($responseId, $deadline, $keys, $owner): void {
+            function ($error, $state) use ($responseId, $deadline, $owner, $graceDocument, $settled, $steering): void {
+                if ($this->modelReadbackOwner($responseId) !== $owner) return;
                 $turn = $this->chatGptTurns[$responseId] ?? null;
-                if (!is_array($turn) || array_intersect_key($turn, $keys) !== $owner) return;
-                if ($readyError !== null || !is_array($ready) || empty($ready['ready']) || microtime(true) >= $deadline) {
-                    if (microtime(true) < $deadline) {
-                        Timer::add(0.25, fn() => $this->verifySettledTaskSend($responseId, $deadline, $owner), null, false);
-                        return;
-                    }
-                    $code = is_array($ready) ? (string) ($ready['code'] ?? 'CHATGPT_SEND_NOT_READY') : 'CHATGPT_SEND_NOT_READY';
-                    $this->taskFailTurn($responseId, $code, 'ChatGPT 编辑器状态稳定后发送控件不可用。');
+                if (!is_array($turn)) return;
+                $ready = $error === null && is_array($state) && !empty($state['ready']);
+                $now = microtime(true);
+                if ($now < $deadline && $ready && $settled) {
+                    $this->verifyTaskBeforeSend($responseId, $owner, $deadline, $graceDocument);
                     return;
                 }
-                $this->verifyTaskFinalModel($responseId, function () use ($responseId): void {
-                    $turn = $this->chatGptTurns[$responseId] ?? null;
-                    if (!is_array($turn)) return;
-                    if (empty($turn['tool_capable'])) {
-                        $this->verifyTaskAttachmentsThenSend($responseId);
-                        return;
-                    }
-                    $connectorName = trim((string) ($turn['connector_name'] ?? ''));
-                    if ($connectorName === '') {
-                        $this->taskFailTurn($responseId, 'CHATGPT_CONNECTOR_NAME_MISSING', '发送前无法确认工具连接器名称。');
-                        return;
-                    }
-                    $this->verifySettledTaskConnector($responseId, $connectorName);
-                });
+                if ($now < $deadline) {
+                    $delay = $graceDocument !== null && !$ready ? 1.0 : 0.25;
+                    Timer::add(min($delay, $deadline - $now), fn() => $this->waitTaskSendReady(
+                        $responseId, $deadline, $owner, $graceDocument, $ready), null, false);
+                    return;
+                }
+                $code = is_array($state) ? (string) ($state['code'] ?? 'CHATGPT_SEND_NOT_READY') : 'CHATGPT_SEND_NOT_READY';
+                $graceUntil = min((float) $turn['deadline'], $deadline + self::TASK_SEND_DISABLED_GRACE_SECONDS);
+                if ($error === null && $code === 'CHATGPT_SEND_DISABLED' && $graceDocument === null && !$steering
+                    && ($turn['operation_kind'] ?? 'response') === 'response' && empty($turn['attachments'])
+                    && empty($turn['sent_at']) && empty($turn['accepted']) && empty($turn['continuation_sending'])
+                    && $now < $graceUntil) {
+                    $this->observeTaskSendGrace($responseId, $graceUntil, $owner);
+                    return;
+                }
+                $this->taskFailTurn($responseId, $code, $settled ? 'ChatGPT 编辑器状态稳定后发送控件不可用。'
+                    : 'ChatGPT 发送控件在限定时间内未进入可点击状态。');
             }, min(15.0, max(0.1, $deadline - microtime(true))));
+    }
+
+    /** Verify the unchanged draft and unsent ledger at both ends of the one bounded wait. */
+    private function observeTaskSendGrace(string $responseId, float $deadline, array $owner,
+        ?string $document = null, ?callable $onReady = null): void
+    {
+        if ($this->modelReadbackOwner($responseId) !== $owner) return;
+        $turn = $this->chatGptTurns[$responseId];
+        $withConnector = !empty($turn['tool_capable']) && empty($turn['retained_connector']);
+        $this->evaluateTask($responseId, WebModelPage::preparedSendDraftExpression((string) $turn['prompt'], $withConnector),
+            function ($error, $draft) use ($responseId, $deadline, $owner, $document, $onReady): void {
+                if ($this->modelReadbackOwner($responseId) !== $owner) return;
+                try {
+                    ['job'=>$job, 'turn'=>$ledgerTurn, 'surface'=>$surface] = TaskLedger::pollExecution($responseId);
+                } catch (GatewayError $failure) {
+                    $this->taskFailTurn($responseId, $failure->errorCode, $failure->getMessage());
+                    return;
+                }
+                if ($job['status'] !== 'running' || $ledgerTurn['status'] !== 'queued' || !empty($ledgerTurn['error_code'])
+                    || $ledgerTurn['response_id'] !== $responseId || $job['generation_id'] !== $ledgerTurn['generation_id']
+                    || $job['submit_intent_at'] !== null || $job['accepted_at'] !== null || $ledgerTurn['submit_intent_at'] !== null
+                    || $surface['id'] !== $owner['surface_id'] || $surface['session_id'] !== $owner['session_id']
+                    || $surface['owner_incarnation'] !== $owner['owner_incarnation'] || $surface['document_nonce'] !== $owner['document_nonce']
+                    || (int) $surface['fencing_version'] !== (int) $owner['fencing_version']) return;
+                $observedDocument = (string) ($draft['document_id'] ?? '');
+                $sameDraft = $error === null && !empty($draft['matched']) && $observedDocument !== ''
+                    && ($document === null || $document === $observedDocument)
+                    && $this->taskChatMatches($responseId, (string) ($draft['url'] ?? ''));
+                $now = microtime(true);
+                if (!$sameDraft || $now >= $deadline) {
+                    $this->taskFailTurn($responseId, $sameDraft ? 'CHATGPT_SEND_DISABLED' : 'CHATGPT_EDITOR_VERIFY_FAILED',
+                        $sameDraft ? 'ChatGPT 发送控件在限定时间内未进入可点击状态。'
+                            : '等待发送期间无法确认原 ChatGPT 草稿，未发送。');
+                    return;
+                }
+                if ($document === null || !empty($draft['ready'])) {
+                    $turn = $this->chatGptTurns[$responseId];
+                    self::writeBrowserDiagnostic(['event'=>$document === null ? 'task_send_wait_extended' : 'task_send_wait_ready',
+                        'command_id'=>(int) $turn['command_id'], 'chat_mode'=>$turn['web_chat']['mode'] ?? 'temporary',
+                        'remaining_ms'=>(int) round(($deadline - $now) * 1000)]);
+                }
+                if ($onReady !== null && !empty($draft['ready'])) {
+                    $onReady();
+                    return;
+                }
+                Timer::add(min(1.0, $deadline - $now), fn() => $this->waitTaskSendReady(
+                    $responseId, $deadline, $owner, $observedDocument), null, false);
+            }, min(15.0, max(0.1, $deadline - microtime(true))));
+    }
+
+    /** Keep the final model, connector and attachment gates after Send becomes available. */
+    private function verifyTaskBeforeSend(string $responseId, array $owner, float $deadline, ?string $graceDocument): void
+    {
+        $verifyContents = function () use ($responseId, $owner): void {
+            if ($this->modelReadbackOwner($responseId) !== $owner) return;
+            $turn = $this->chatGptTurns[$responseId];
+            if (empty($turn['tool_capable'])) {
+                $this->verifyTaskAttachmentsThenSend($responseId);
+                return;
+            }
+            $connectorName = trim((string) ($turn['connector_name'] ?? ''));
+            if ($connectorName === '') {
+                $this->taskFailTurn($responseId, 'CHATGPT_CONNECTOR_NAME_MISSING', '发送前无法确认工具连接器名称。');
+                return;
+            }
+            $this->verifySettledTaskConnector($responseId, $connectorName);
+        };
+        $this->verifyTaskFinalModel($responseId, function () use ($responseId, $owner, $deadline, $graceDocument, $verifyContents): void {
+            if ($graceDocument === null) $verifyContents();
+            else $this->observeTaskSendGrace($responseId, $deadline, $owner, $graceDocument, $verifyContents);
+        });
     }
 
     /** Final submission is allowed only if ChatGPT still reports the exact requested effort. */
