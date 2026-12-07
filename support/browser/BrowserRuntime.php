@@ -3950,7 +3950,8 @@ JS;
                         if (isset($this->taskResumeAttachments[$resumeKey])) $this->taskResumeAttachments[$resumeKey] = $responseId;
                     }
                     $ledger = TaskLedger::execution($responseId);
-                    if (\app\gateway\model\SteeringContext::isDelta(ResponseJob::execution($responseId))
+                    $steeringDelta = \app\gateway\model\SteeringContext::isDelta(ResponseJob::execution($responseId));
+                    if ($steeringDelta
                         && ($ledger['turn']['response_id'] !== $responseId
                             || $ledger['turn']['generation_id'] !== $ledger['job']['generation_id'])) {
                         $this->detachTaskSessionRaw($sessionId);
@@ -3966,6 +3967,7 @@ JS;
                         'recovery_command_id' => $recover ? $commandId : 0,
                         'web_chat' => TaskWebChat::state((string) $ledger['turn']['task_id']),
                         'temporary_model_switch' => TaskWebChat::temporaryModelSwitch($ledger['job']),
+                        'steering_delta' => $steeringDelta,
                         'main_frame_id' => null,
                         'security_challenge_active' => false,
                         'security_challenge_path' => null,
@@ -3985,7 +3987,7 @@ JS;
                 $pageDeadline = min((float) $ledger['turn']['deadline_at'], microtime(true)
                     + (float) Config::get('gateway', 'browser_start_timeout_seconds'));
                 $pageWait = max(0.0, $pageDeadline - microtime(true));
-                $pageEnabled = function ($pageError) use ($responseId, $commandId, $sessionId, $recover, $pageOwner, $pageGeneration, $pageWait, $pageDeadline): void {
+                $pageEnabled = function ($pageError, float $pageWait) use ($responseId, $commandId, $sessionId, $recover, $pageOwner, $pageGeneration, $pageDeadline): void {
                     $currentOwner = $this->taskSessions[$sessionId] ?? [];
                     foreach (['response_id','surface_id','owner_incarnation','fencing_version'] as $key) {
                         if (($currentOwner[$key] ?? null) !== ($pageOwner[$key] ?? null)) return;
@@ -4016,24 +4018,37 @@ JS;
                         if ($failure instanceof GatewayError) return;
                         throw $failure;
                     }
-                    if ((string) $currentLedger['turn']['generation_id'] !== $pageGeneration
+                    if ($currentLedger['turn']['response_id'] !== $responseId
+                        || (int) $currentLedger['job']['command_id'] !== $commandId
+                        || (string) $currentLedger['turn']['generation_id'] !== $pageGeneration
                         || (string) $currentLedger['surface']['owner_incarnation'] !== (string) $pageOwner['owner_incarnation']
                         || (int) $currentLedger['surface']['fencing_version'] !== (int) $pageOwner['fencing_version']
-                        || in_array($currentLedger['turn']['status'], ['failed','cancelled','superseded','committed','needs_attention'], true)) return;
+                        || $currentLedger['surface']['session_id'] !== $sessionId
+                        || in_array($currentLedger['turn']['status'], ['failed','cancelled','superseded','committed','needs_attention'], true)) {
+                        $this->discardUninitializedTaskSession($sessionId, $commandId);
+                        return;
+                    }
                     if (in_array($currentLedger['turn']['error_code'] ?? '', ['CODEX_USER_STOP_PENDING','CODEX_USER_STOP_WAITING_TOOLS'], true)) {
-                        unset($this->taskSessions[$sessionId]);
-                        $this->detachTaskSessionRaw($sessionId);
+                        $this->discardUninitializedTaskSession($sessionId, $commandId);
                         $this->finishCommand($commandId, ['status'=>'user_stop_pending']);
                         return;
                     }
+                    unset($this->taskSessions[$sessionId]['on_initial_renderer_loss']);
                     if ($pageError !== null) {
+                        $lostRenderer = !empty($this->taskSessions[$sessionId]['renderer_loss_count']);
+                        if ($lostRenderer) $pageError = ['code'=>0,'message'=>'BROWSER_CDP_RENDERER_UNAVAILABLE'];
                         try {
                             if (!TaskLedger::browserPageInitializationFailed($responseId, $pageError, $pageWait,
                                 (string) $pageOwner['owner_incarnation'], (int) $pageOwner['fencing_version'])) return;
                         } catch (GatewayError $observationError) {
                             if (in_array($observationError->errorCode, ['surface_fence_lost','response_superseded','task_ledger_missing'], true)) return;
                         } catch (\Throwable) { /* Diagnostic failure must not replace the original CDP failure. */ }
-                        $this->taskFailTurn($responseId, 'CHATGPT_PAGE_ENABLE_FAILED', '任务页面控制能力初始化失败。', $recover);
+                        $this->discardUninitializedTaskSession($sessionId, $commandId);
+                        $message = !$lostRenderer ? '任务页面控制能力初始化失败。' : ($recover
+                            ? '原任务页的 Chrome 渲染器已失效，无法继续观察原回合。'
+                            : '原任务页的 Chrome 渲染器已失效，未能安全恢复，本轮未发送。');
+                        $this->taskFailTurn($responseId, $lostRenderer ? 'CHATGPT_PAGE_RENDERER_UNAVAILABLE' : 'CHATGPT_PAGE_ENABLE_FAILED',
+                            $message, $recover);
                         return;
                     }
                     $this->taskCdp->send('Page.getFrameTree', [], $sessionId,
@@ -4045,12 +4060,115 @@ JS;
                     $this->initializeTaskControlStep($responseId, $commandId, $sessionId, $recover,
                         $this->taskSessions[$sessionId], $pageGeneration, $pageDeadline);
                 };
-                if ($pageWait <= 0.0) {
-                    $pageEnabled(['code'=>-2, 'message'=>'BROWSER_CDP_TIMEOUT']);
-                    return;
-                }
-                $this->taskCdp->send('Page.enable', [], $sessionId, $pageEnabled, $pageWait);
+                $pageAttempt = 0;
+                $enable = function () use ($sessionId, $pageDeadline, $pageEnabled, &$pageAttempt): void {
+                    if (!isset($this->taskSessions[$sessionId]) || !$this->taskCdp->ready()) return;
+                    $remaining = max(0.0, $pageDeadline - microtime(true));
+                    if ($remaining <= 0.0) {
+                        $pageEnabled(['code'=>-2, 'message'=>'BROWSER_CDP_TIMEOUT'], $remaining);
+                        return;
+                    }
+                    $attempt = ++$pageAttempt;
+                    $this->taskCdp->send('Page.enable', [], $sessionId,
+                        static function ($error) use ($pageEnabled, $remaining, $attempt, &$pageAttempt): void {
+                            if ($attempt === $pageAttempt) $pageEnabled($error, $remaining);
+                        }, $remaining);
+                };
+                if ($pageWait <= 0.0) { $enable(); return; }
+                // Chrome can retain a target after losing its renderer. Inspector is answered
+                // by the browser process and reports this even when Page.enable cannot reply.
+                $this->taskCdp->send('Inspector.enable', [], $sessionId,
+                    function () use ($responseId, $sessionId, $targetId, $url, $recover, $pageDeadline, $pageEnabled, $enable, &$pageAttempt): void {
+                        if (!isset($this->taskSessions[$sessionId]) || !$this->taskCdp->ready()) return;
+                        $attempted = $reloading = false;
+                        $unavailable = static fn() => $pageEnabled(['code'=>0,'message'=>'BROWSER_CDP_RENDERER_UNAVAILABLE'], 0.0);
+                        $onLoss = function () use ($responseId, $sessionId, $targetId, $url, $recover, $pageDeadline, $enable,
+                            $unavailable, &$pageAttempt, &$attempted, &$reloading): void {
+                            if ($reloading) return;
+                            $pageAttempt++; // An acknowledgement on the old document cannot start preparation.
+                            if ($attempted) { $unavailable(); return; }
+                            $attempted = $reloading = true;
+                            $this->reloadCrashedTaskPage($responseId, $sessionId, $targetId, $url, $recover, $pageDeadline,
+                                static function (bool $reloaded) use ($enable, $unavailable, &$reloading): void {
+                                    $reloading = false;
+                                    if ($reloaded) $enable();
+                                    else $unavailable();
+                                });
+                        };
+                        $this->taskSessions[$sessionId]['on_initial_renderer_loss'] = $onLoss;
+                        if (empty($this->taskSessions[$sessionId]['renderer_loss_count'])) $enable();
+                        else $onLoss();
+                    }, min(15.0, $pageWait));
             }, 15.0);
+    }
+
+    /** Recover only the crashed target's exact URL, before any prompt or tool activity. */
+    private function reloadCrashedTaskPage(string $responseId, string $sessionId, string $targetId, string $observedUrl,
+        bool $recover, float $deadline, callable $after): void
+    {
+        $owner = $this->taskSessions[$sessionId] ?? [];
+        $inspectWait = min(15.0, $deadline - microtime(true));
+        if ($recover || empty($owner['renderer_loss_count']) || !empty($owner['steering_delta'])
+            || !empty($owner['temporary_model_switch']) || $inspectWait <= 0.0) {
+            $after(false);
+            return;
+        }
+        $this->taskCdp->send('Target.getTargetInfo', ['targetId'=>$targetId], null,
+            function ($error, array $result) use ($responseId, $sessionId, $targetId, $observedUrl, $deadline, $owner, $after): void {
+                if (!$this->taskCdp->ready() || ($this->taskSessions[$sessionId]['response_id'] ?? null) !== $responseId) return;
+                $info = $result['targetInfo'] ?? [];
+                if ($error !== null || ($info['type'] ?? null) !== 'page' || ($info['targetId'] ?? null) !== $targetId
+                    || ($info['url'] ?? null) !== $observedUrl) { $after(false); return; }
+                $url = $this->crashedTaskPageReloadUrl($responseId, $sessionId, $targetId, $observedUrl, $owner);
+                $remaining = min(60.0, $deadline - microtime(true));
+                if ($url === null || $remaining <= 0.0) { $after(false); return; }
+                $loss = (int) ($this->taskSessions[$sessionId]['renderer_loss_count'] ?? 0);
+                $this->taskCdp->send('Page.navigate', ['url'=>$url], $sessionId,
+                    function ($navigateError, array $navigation) use ($sessionId, $responseId, $loss, $after): void {
+                        $current = $this->taskSessions[$sessionId] ?? [];
+                        if (!$this->taskCdp->ready() || ($current['response_id'] ?? null) !== $responseId) return;
+                        $reloaded = $navigateError === null && empty($navigation['errorText']) && empty($navigation['isDownload'])
+                            && !empty($navigation['loaderId']) && (int) ($current['renderer_loss_count'] ?? 0) === $loss;
+                        if ($reloaded) unset($this->taskSessions[$sessionId]['renderer_loss_count']);
+                        $after($reloaded);
+                    }, $remaining);
+            }, $inspectWait);
+    }
+
+    /** The Chromium target and ledger must both still identify the permitted document. */
+    private function crashedTaskPageReloadUrl(string $responseId, string $sessionId, string $targetId, string $observedUrl,
+        array $owner): ?string
+    {
+        try {
+            $ledger = TaskLedger::pollExecution($responseId);
+            $surface = $ledger['surface'];
+            if ($surface['target_id'] !== $targetId || $surface['session_id'] !== $sessionId || $surface['url'] !== $observedUrl
+                || $surface['owner_incarnation'] !== $owner['owner_incarnation']
+                || (int) $surface['fencing_version'] !== $owner['fencing_version']) return null;
+            $chat = TaskWebChat::state((string) $ledger['job']['task_id']);
+            $savedChat = $chat['mode'] === 'regular' && !empty($chat['conversation_id']) && !empty($chat['account_key'])
+                && WebModelPage::isTaskChatUrl($observedUrl, self::modelUrl(), 'regular', $chat['conversation_id']);
+            $emptyPage = empty($chat['conversation_id']) && ($observedUrl === 'about:blank'
+                || WebModelPage::isTaskChatStartUrl($observedUrl, self::modelUrl(), $chat['mode']));
+            if ((!$savedChat && !$emptyPage) || !TaskLedger::canReloadCrashedUnsentPage($ledger, $savedChat)) return null;
+            return $savedChat ? self::taskModelUrl('regular', $chat['conversation_id']) : $observedUrl;
+        } catch (\Throwable $error) {
+            $this->recordLoopFailure('task_renderer_recovery', $error);
+            return null;
+        }
+    }
+
+    /** A failed preflight owns a CDP session before it has a registered chat observer. */
+    private function discardUninitializedTaskSession(string $sessionId, int $commandId): void
+    {
+        $owner = $this->taskSessions[$sessionId] ?? null;
+        if ($owner === null) return;
+        unset($this->taskSessions[$sessionId], $this->taskResumeAttachments[(string) $owner['surface_id'] . ':' . $commandId]);
+        try {
+            TaskLedger::detachSurface((string) $owner['surface_id'], (string) $owner['owner_incarnation'],
+                (int) $owner['fencing_version'], $sessionId);
+        } catch (\Throwable) {}
+        $this->detachTaskSessionRaw($sessionId);
     }
 
     /**
@@ -12725,6 +12843,12 @@ JS;
         if ($method === 'Browser.downloadProgress') { $this->onTaskDownloadProgress($params); return; }
         $sessionId = (string) ($message['sessionId'] ?? '');
         if ($sessionId === '' || !isset($this->taskSessions[$sessionId])) return;
+        if ($method === 'Inspector.targetCrashed') {
+            $this->taskSessions[$sessionId]['renderer_loss_count'] = (int) ($this->taskSessions[$sessionId]['renderer_loss_count'] ?? 0) + 1;
+            $recover = $this->taskSessions[$sessionId]['on_initial_renderer_loss'] ?? null;
+            if ($recover !== null) $recover();
+            return;
+        }
         $owner = $this->taskSessions[$sessionId];
         // Passive metrics are deliberately independent of send/retry/completion decisions.
         // They continue through closed tool Responses while this exact physical turn is alive.

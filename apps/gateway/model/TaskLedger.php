@@ -2817,7 +2817,8 @@ final class TaskLedger
         $method = in_array($method, ['Page.enable','Network.enable','Emulation.setDeviceMetricsOverride',
             'Emulation.setFocusEmulationEnabled'], true) ? $method : 'Page.enable';
         $facts = ['method'=>$method, 'cdp_code'=>max(-2147483648, min(2147483647, (int) ($error['code'] ?? 0))),
-            'cause'=>in_array($reason, ['BROWSER_CDP_TIMEOUT','BROWSER_CDP_DISCONNECTED','BROWSER_CDP_ERROR','BROWSER_CDP_SEND_FAILED'], true)
+            'cause'=>in_array($reason, ['BROWSER_CDP_TIMEOUT','BROWSER_CDP_DISCONNECTED','BROWSER_CDP_ERROR',
+                'BROWSER_CDP_SEND_FAILED','BROWSER_CDP_RENDERER_UNAVAILABLE'], true)
                 ? $reason : 'CDP_PROTOCOL_ERROR',
             'wait_budget_ms'=>(int) round(max(0.0, min(600.0, $waitSeconds)) * 1000)];
         return Schema::transaction(function () use ($responseId, $facts, $incarnation, $fence): bool {
@@ -2829,6 +2830,43 @@ final class TaskLedger
                 'browser_page_initialization_failed', $facts);
             return true;
         });
+    }
+
+    /** Require an unsent turn, with settled receipts on a saved page or a clean first-use page. */
+    public static function canReloadCrashedUnsentPage(array $ledger, bool $savedChat): bool
+    {
+        ['job'=>$job, 'turn'=>$turn, 'surface'=>$surface] = $ledger;
+        if ($job['operation_kind'] !== 'response' || $job['status'] !== 'queued' || $turn['status'] !== 'queued'
+            || $job['id'] !== $turn['response_id'] || $job['generation_id'] !== $turn['generation_id']
+            || $job['command_id'] === null || $job['submit_intent_at'] !== null || $job['accepted_at'] !== null
+            || (int) $job['transport_stage_sent'] !== 0 || $turn['submit_intent_at'] !== null || $turn['submitted_at'] !== null
+            || (int) $turn['deadline_at'] <= time() || $turn['error_code'] !== null || $surface['status'] !== 'ready') return false;
+
+        $db = SDB(null, 'medoo', 'sqlite');
+        $previous = $db->table('gateway_task_turns')->where('surface_id', $surface['id'])->where('submit_intent_at', '<>', null)
+            ->order([['submit_intent_at','DESC'],['rowid','DESC']])->find('id,status');
+        if ($savedChat ? (!is_array($previous) || $previous['status'] !== 'committed') : $previous !== null) return false;
+        if (!$savedChat) {
+            $staged = $db->table('gateway_response_jobs')->where('surface_id', $surface['id'])
+                ->where('transport_stage_sent','>',0)->find('id');
+            if ($staged !== null) return false;
+        }
+
+        $pending = $db->table('gateway_tool_invocations')->where('task_id', $job['task_id'])
+            ->where('status','IN',['registered','delivered','unknown'])->find('id');
+        if ($pending !== null) return false;
+        if (is_array($previous)) {
+            $receipt = $db->table('gateway_tool_invocations')->where('turn_id', $previous['id'])
+                ->where('status','completed')->where('result_delivered_at',null)->find('id');
+            if ($receipt !== null) return false;
+            $previousBinding = $db->table('gateway_mcp_bindings')->where('turn_id', $previous['id'])->find('status');
+            if ($previousBinding === false || (is_array($previousBinding) && $previousBinding['status'] !== 'completed')) return false;
+        }
+        if (empty($job['mcp_binding_id'])) return true;
+        $binding = $db->table('gateway_mcp_bindings')->where('id', $job['mcp_binding_id'])
+            ->find('turn_id,status,sent_at,started_at,activity_revision');
+        return is_array($binding) && $binding['turn_id'] === $turn['id'] && $binding['status'] === 'awaiting_start'
+            && $binding['sent_at'] === null && $binding['started_at'] === null && (int) $binding['activity_revision'] === 0;
     }
 
     /**
@@ -3587,12 +3625,14 @@ final class TaskLedger
     }
 
     /** Detach a CDP session without retiring the conversation page. */
-    public static function detachSurface(string $surfaceId, string $incarnation, int $fence): void
+    public static function detachSurface(string $surfaceId, string $incarnation, int $fence, ?string $expectedSession = null): void
     {
         $surface = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_surfaces')->where('id', $surfaceId)->find();
         if (!is_array($surface)) return;
         self::assertFence($surface, $incarnation, $fence);
-        SDB(null, 'medoo', 'sqlite')->table('gateway_browser_surfaces')->where('id', $surfaceId)->where('fencing_version', $fence)->update([
+        $query = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_surfaces')->where('id', $surfaceId)->where('fencing_version', $fence);
+        if ($expectedSession !== null) $query->where('session_id', $expectedSession);
+        $query->update([
             'session_id' => null, 'updated_at' => time(),
         ]);
     }
