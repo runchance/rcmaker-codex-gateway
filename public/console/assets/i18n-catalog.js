@@ -378,6 +378,7 @@ window.GatewayTranslations = {
     "工具隧道已连接，继续创建并检查连接器。": "Tunnel connected. Create and verify the connector next.",
     "工具隧道还在连接，请稍后再次检查。": "The tunnel is still connecting. Check again shortly.",
     "工具隧道连接失败，请检查代理、Tunnel ID 和 API Key。": "Tunnel connection failed. Check the proxy, Tunnel ID and API key.",
+    "工具隧道暂时无法从 OpenAI 接收请求，正在重试。": "The tool tunnel cannot receive requests from OpenAI right now. It is retrying.",
     "工具隧道重建后，正在等待浏览器准备自动复检连接器。": "The rebuilt tunnel is waiting for the browser before automatic connector verification.",
     "工具隧道重建后，正在自动复检连接器。": "Automatically checking the connector after rebuilding the tunnel.",
     "工具：": "Tool: ",

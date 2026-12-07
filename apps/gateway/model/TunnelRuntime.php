@@ -14,6 +14,7 @@ use RC\Config;
 final class TunnelRuntime
 {
     public const VERSION = '0.0.15';
+    public const POLL_UNAVAILABLE = 'TUNNEL_POLL_UNAVAILABLE';
     private const ALIAS = 'rcmaker-ai-web';
     private const PROFILE = 'rcmaker-ai-web';
     private const RELEASE_BASE = 'https://github.com/openai/tunnel-client/releases/download/v' . self::VERSION;
@@ -90,7 +91,7 @@ final class TunnelRuntime
             // on every idle health tick used to hash the Runtime and spawn `tunnel-client
             // --version` about every six seconds even while the owned process was healthy.
             // A live OwnedRuntime is already fenced to this project and exact executable, so
-            // periodic readiness only needs the bounded loopback /readyz probe below.
+            // periodic readiness only needs bounded loopback health observations.
             $binary = self::install($revision);
             // Migrate the previous detached alias once. Both directories are pinned to this installation.
             self::stopWith($binary, $env);
@@ -119,9 +120,7 @@ final class TunnelRuntime
                 self::root(), 'tunnel', self::root() . '/runtime.log');
             self::$ownedConfiguration = $configuration;
         }
-        $status = self::localStatus(self::binaryPath(), $env);
-        self::writeState($status['ready'] ? 'ready' : 'starting', $revisionId, self::VERSION, null);
-        if ($status['ready']) ConnectorState::scheduleRuntimeCheck();
+        if (self::observeLocalStatus($revisionId, startingIfStopped: true) === 'ready') ConnectorState::scheduleRuntimeCheck();
         return self::snapshot();
     }
 
@@ -259,6 +258,7 @@ final class TunnelRuntime
         }
     }
 
+    /** Refresh the persisted tunnel status using only the running daemon's loopback endpoints. */
     public static function refresh(): array
     {
         if (!is_file(self::binaryPath())) {
@@ -268,9 +268,8 @@ final class TunnelRuntime
         $networkState = NetworkSettings::state();
         $revisionId = $networkState['applied_php_revision'] === null ? 0 : (int) $networkState['applied_php_revision'];
         if ($revisionId < 1) return self::snapshot();
-        $revision = NetworkSettings::revision($revisionId);
-        $status = self::localStatus(self::binaryPath(), self::childEnvironment($revision));
-        self::writeState($status['ready'] ? 'ready' : ($status['running'] ? 'starting' : 'stopped'), $revisionId, self::VERSION, null);
+        NetworkSettings::usable(NetworkSettings::revision($revisionId));
+        self::observeLocalStatus($revisionId);
         return self::snapshot();
     }
 
@@ -482,25 +481,70 @@ final class TunnelRuntime
         }
     }
 
-    /** Local readiness of the foreground runtime; no remote inventory lookup or user credentials needed. */
-    private static function localStatus(string $binary, array $env): array
+    /** Publish the same local observation for the runtime owner and manual console refresh. */
+    private static function observeLocalStatus(int $revisionId, bool $startingIfStopped = false): string
+    {
+        $observation = self::localStatus();
+        $status = $observation['state'];
+        if ($status === 'ready' && !$observation['poll_recovered']) {
+            $previous = self::state();
+            if ($previous['last_error'] === self::POLL_UNAVAILABLE && (int) $previous['network_revision'] === $revisionId) {
+                // Startup readiness alone cannot replace a known failed poll with a successful one.
+                return 'error';
+            }
+        }
+        if ($startingIfStopped && $status === 'stopped') $status = 'starting';
+        self::writeState($status, $revisionId, self::VERSION, $observation['error']);
+        return $status;
+    }
+
+    /** Read local startup readiness and observed request polling without initiating remote traffic. */
+    private static function localStatus(): array
     {
         $file = self::root() . '/health.url';
         $url = is_file($file) ? trim((string) file_get_contents($file)) : '';
-        $stopped = ['running' => false, 'healthy' => false, 'ready' => false, 'state' => 'stopped'];
+        $stopped = ['state'=>'stopped', 'error'=>null, 'poll_recovered'=>false];
         if (!preg_match('~\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})/?\z~', $url, $match) || (int) $match[1] > 65535) return $stopped;
+        $base = rtrim($url, '/');
         $client = curl();
         try {
             $client->setTimeout(1);
             $client->setOpt(CURLOPT_CONNECTTIMEOUT_MS, 300);
             $client->setOpt(CURLOPT_PROXY, '');
             $client->setOpt(CURLOPT_NOPROXY, '*');
-            $client->get(rtrim($url, '/') . '/readyz');
+            $client->setOpt(CURLOPT_FOLLOWLOCATION, false);
+            $client->setOpt(CURLOPT_MAXFILESIZE, 65536);
+            $client->get($base . '/health?details=true');
+            if ((int) $client->curlErrorCode === 0 && (int) $client->httpStatusCode === 200) {
+                $status = self::parseLocalHealth((string) $client->rawResponse);
+                if ($status !== null) return $status;
+            }
+
+            $client->get($base . '/readyz');
+            if ((int) $client->curlErrorCode !== 0) return $stopped;
             $code = (int) $client->httpStatusCode;
-            $running = (int) $client->curlErrorCode === 0 && in_array($code, [200, 503], true);
-            return ['running' => $running, 'healthy' => $code === 200, 'ready' => $code === 200,
-                'state' => $code === 200 ? 'ready' : ($running ? 'starting' : 'stopped')];
+            return ['state'=>match ($code) {200=>'ready', 503=>'starting', default=>'stopped'},
+                'error'=>null, 'poll_recovered'=>false];
         } finally { $client->close(); }
+    }
+
+    /** Keep startup readiness separate from repeated request polling failures in tunnel-client's health snapshot. */
+    private static function parseLocalHealth(string $payload): ?array
+    {
+        $health = json_decode($payload, true, 16);
+        if (($health['schema_version'] ?? null) !== 1 || !is_bool($health['live'] ?? null)
+            || !is_bool($health['ready'] ?? null)) return null;
+        if (!$health['live']) return ['state'=>'stopped', 'error'=>null, 'poll_recovered'=>false];
+
+        $poll = $health['components']['control-plane'] ?? [];
+        $failures = $poll['details']['consecutive_failures'] ?? null;
+        // Starting another poll preserves the failure streak until the poll actually succeeds.
+        if (($poll['status'] ?? null) === 'degraded' && in_array($poll['state'] ?? null, ['polling', 'backoff'], true)
+            && is_int($failures) && $failures >= 2) {
+            return ['state'=>'error', 'error'=>self::POLL_UNAVAILABLE, 'poll_recovered'=>false];
+        }
+        $pollRecovered = ($poll['status'] ?? null) === 'ok' && $failures === 0 && !empty($poll['details']['last_success']);
+        return ['state'=>$health['ready'] ? 'ready' : 'starting', 'error'=>null, 'poll_recovered'=>$pollRecovered];
     }
 
     private static function stopWith(string $binary, array $env): void

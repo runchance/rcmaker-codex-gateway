@@ -50,7 +50,7 @@ final class NetworkSettings
             $tunnelRevision = $tunnel['network_revision'];
             $tunnelStatus = match ((string) $tunnel['status']) {
                 'ready' => $tunnelRevision === (int) $saved['id'] ? 'applied' : 'pending',
-                'error' => 'apply_failed',
+                'error' => $tunnel['last_error'] === TunnelRuntime::POLL_UNAVAILABLE ? 'pending' : 'apply_failed',
                 'starting' => 'pending',
                 default => 'not_applied',
             };

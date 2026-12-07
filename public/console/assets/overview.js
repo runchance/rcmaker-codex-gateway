@@ -2,6 +2,8 @@
     'use strict';
     const byId = id => document.getElementById(id);
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const tunnelIsRetrying = tunnel => tunnel.last_error === 'TUNNEL_POLL_UNAVAILABLE';
+    const tunnelRetryMessage = '工具隧道暂时无法从 OpenAI 接收请求，正在重试。';
     let snapshot = null, reading = false, busy = false, activeLayer = null, setupDialogIndex = null;
     let usageSnapshot = null;
     let accountResetPending = false, accountResetting = false, nativeSignIn = null;
@@ -352,8 +354,16 @@
             byId('account-reset').disabled = busy || accountResetPending;
         }
         if (!accountResetting) byId('account-reset').textContent = profileResetRequired ? I18n.t('继续清空内置 Chrome 登录资料') : I18n.t('清空内置 Chrome 登录资料');
-        badge('tools-status', state.toolsReady ? I18n.t('已连接') : (state.modelReady ? I18n.t('待配置') : I18n.t('等待')), state.toolsReady ? 'good' : (state.modelReady ? 'pending' : ''));
-        byId('tools-detail').textContent = state.toolsReady ? I18n.t('连接器已验证。') : (state.modelReady ? (tunnel.status === 'ready' ? (connector.reconnecting ? (connector.recheck_queued ? I18n.t('正在自动复检连接器。') : I18n.t('等待浏览器就绪后复检。')) : (connector.last_error ? I18n.error(connector.last_error, connector.error_code || 'CONNECTOR_NOT_VERIFIED') : I18n.t('隧道已连接，请验证连接器。'))) : I18n.t('连接隧道并验证连接器。')) : I18n.t('请先登录并同步模型。'));
+        const tunnelRetrying = tunnelIsRetrying(tunnel);
+        const toolsLabel = tunnelRetrying ? '连接中' : (state.toolsReady ? '已连接' : (state.modelReady ? '待配置' : '等待'));
+        badge('tools-status', I18n.t(toolsLabel), state.toolsReady ? 'good' : (state.modelReady || tunnelRetrying ? 'pending' : ''));
+        const toolsDetail = byId('tools-detail');
+        if (tunnelRetrying) toolsDetail.textContent = I18n.t(tunnelRetryMessage);
+        else if (state.toolsReady) toolsDetail.textContent = I18n.t('连接器已验证。');
+        else if (!state.modelReady) toolsDetail.textContent = I18n.t('请先登录并同步模型。');
+        else if (tunnel.status !== 'ready') toolsDetail.textContent = I18n.t('连接隧道并验证连接器。');
+        else if (connector.reconnecting) toolsDetail.textContent = I18n.t(connector.recheck_queued ? '正在自动复检连接器。' : '等待浏览器就绪后复检。');
+        else toolsDetail.textContent = connector.last_error ? I18n.error(connector.last_error, connector.error_code || 'CONNECTOR_NOT_VERIFIED') : I18n.t('隧道已连接，请验证连接器。');
         byId('open-tools').textContent = state.toolsReady ? I18n.t('管理连接') : I18n.t('配置工具连接');
         if (!labelsOnly) {
             byId('open-tools').disabled = profileResetRequired || !state.modelReady;
@@ -384,7 +394,7 @@
         const tunnelReady = tunnel.status === 'ready';
         const keyReady = settings.runtime_key_configured === true || Number(settings.runtime_key_configured || 0) === 1;
         const connectorReady = connector.verified === true || Number(connector.verified || 0) === 1;
-        badge('tools-tunnel-guide-status', tunnelReady ? I18n.t('已连接') : (tunnelSaved ? I18n.t('已保存') : I18n.t('待创建')), tunnelReady ? 'good' : 'pending');
+        badge('tools-tunnel-guide-status', tunnelReady ? I18n.t('已连接') : (tunnelIsRetrying(tunnel) ? I18n.t('连接中') : (tunnelSaved ? I18n.t('已保存') : I18n.t('待创建'))), tunnelReady ? 'good' : 'pending');
         badge('tools-key-guide-status', keyReady ? I18n.t('已保存') : I18n.t('待创建'), keyReady ? 'good' : 'pending');
         const connectorStatus = connectorReady ? I18n.t('已通过') : (connector.reconnecting
             ? (connector.recheck_queued ? I18n.t('自动复检中') : I18n.t('等待自动复检'))
@@ -1021,7 +1031,8 @@
             while (true) {
                 const tunnel = await Gateway.request('/api/settings/tunnel');
                 if (tunnel.status === 'ready') break;
-                if (tunnel.status === 'error') throw new Error(I18n.t('工具隧道连接失败，请检查代理、Tunnel ID 和 API Key。'));
+                if (tunnel.status === 'error') throw new Error(I18n.t(tunnelIsRetrying(tunnel)
+                    ? tunnelRetryMessage : '工具隧道连接失败，请检查代理、Tunnel ID 和 API Key。'));
                 if (Date.now() >= tunnelDeadline) throw new Error(I18n.t('工具隧道还在连接，请稍后再次检查。'));
                 await new Promise(resolve => setTimeout(resolve, 1000));
             }
