@@ -375,7 +375,7 @@ final class TaskLedger
         }
         Schema::transaction(static function () use ($responseId, $subscriberId, $attached, $terminal): void {
             $db = SDB(null, 'medoo', 'sqlite');
-            $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
             if (!is_array($job) || !in_array($job['status'], ['queued', 'running', 'completed', 'failed'], true)) return;
             $isTerminal = in_array($job['status'], ['completed', 'failed'], true);
             if (($attached && $isTerminal) || ($terminal && !$isTerminal)) return;
@@ -439,7 +439,7 @@ final class TaskLedger
                     throw new GatewayError('tool_outcome_unknown', '停止前的工具结果尚未确认；未全量重发或重新执行。', 409);
                 }
                 $parent = empty($spec['previous_response_id']) ? null
-                    : $db->table('gateway_response_jobs')->where('id', $spec['previous_response_id'])->find();
+                    : $db->table('gateway_response_jobs_read')->where('id', $spec['previous_response_id'])->find();
                 if ($parent === null || (is_array($parent) && $parent['task_id'] === $taskId
                     && $parent['durable_turn_id'] === $latestTurn['id'])) {
                     // A stopped response is readable history, never a live continuation handle.
@@ -541,7 +541,7 @@ final class TaskLedger
             }
         }
         if (is_array($link) && !$hasToolOutputs && !empty($spec['previous_response_id'])) {
-            $parent = $db->table('gateway_response_jobs')->where('id', (string) $spec['previous_response_id'])->find();
+            $parent = $db->table('gateway_response_jobs_read')->where('id', (string) $spec['previous_response_id'])->find();
             if (is_array($parent) && (string) ($parent['task_id'] ?? '') !== $taskId) {
                 $parentTask = $db->table('gateway_tasks')->where('id', (string) ($parent['task_id'] ?? ''))->find();
                 if (is_array($parentTask) && $parentTask['client_id'] === ($spec['client_id'] ?? 'responses')
@@ -574,7 +574,7 @@ final class TaskLedger
         if (!$newResponse && !$newCheckpoint) return ['spec' => $spec, 'prepared' => false];
         $lastFailed = null;
         if ($task['status'] === 'needs_attention') {
-            $lastFailed = $db->table('gateway_response_jobs')->where('task_id', $taskId)->where('status', 'failed')
+            $lastFailed = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)->where('status', 'failed')
                 ->order([['rowid', 'DESC']])->limit(1)->find();
             if (is_array($lastFailed) && (ContextRecovery::retireFailedStagingUnlocked((string) $lastFailed['id'])
                 || ContextRecovery::releaseKnownNoProgressUnlocked((string) $lastFailed['id']))) {
@@ -700,7 +700,7 @@ final class TaskLedger
         $db = SDB(null, 'medoo', 'sqlite');
         $taskId = (string)$task['id'];
         if (!empty($spec['previous_response_id'])) {
-            $previous = $db->table('gateway_response_jobs')->where('id', $spec['previous_response_id'])->find();
+            $previous = $db->table('gateway_response_jobs_read')->where('id', $spec['previous_response_id'])->find();
             if (!is_array($previous) || $previous['task_id'] !== $taskId) return false;
         }
         $turns = $db->table('gateway_task_turns')->where('task_id', $taskId)
@@ -709,7 +709,7 @@ final class TaskLedger
         $turn = $turns[0];
         if (empty($turn['client_turn_id']) || $turn['client_turn_id'] === $spec['turn_id']
             || ($task['current_epoch_id'] ?? null) !== $turn['epoch_id']) return false;
-        $job = $db->table('gateway_response_jobs')->where('id', $turn['response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $turn['response_id'])->find();
         if (!is_array($job) || $job['task_id'] !== $taskId || ($job['operation_kind'] ?? '') !== 'response'
             || !in_array($job['status'], ['queued', 'running'], true) || !self::ownsCurrentGeneration($job, $turn)
             || ($job['turn_id'] ?? null) !== $turn['client_turn_id']) return false;
@@ -876,7 +876,7 @@ final class TaskLedger
             || !empty($checkpoint['source_response_id'])
             || $checkpoint['summary'] !== null || $checkpoint['response_json'] !== null
             || $checkpoint['committed_at'] !== null || $checkpoint['consumed_at'] !== null) return false;
-        $job = $db->table('gateway_response_jobs')->where('id', (string) $checkpoint['response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', (string) $checkpoint['response_id'])->find();
         $latest = ResponseJob::latestForTaskUnlocked($taskId);
         if (!is_array($job) || !is_array($latest) || $latest['id'] !== $job['id']
             || $job['task_id'] !== $taskId || $job['compact_id'] !== $checkpoint['id']
@@ -1071,7 +1071,7 @@ final class TaskLedger
             }
         }
         if ($sourceId === null) return false;
-        $source = $db->table('gateway_response_jobs')->where('id', $sourceId)->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $sourceId)->find();
         if (!is_array($source) || $source['task_id'] !== $taskId
             || $source['status'] !== 'completed' || $source['round_kind'] !== 'tool_call'
             || $source['operation_kind'] !== 'response' || empty($source['mcp_binding_id'])
@@ -1219,7 +1219,7 @@ final class TaskLedger
             $task['native_agent_path'] = $child['agent_path'];
         }
         if ((string) $task['status'] === 'needs_attention') {
-            $last = $db->table('gateway_response_jobs')->where('task_id', $taskId)->where('status', 'failed')->order([['rowid','DESC']])->limit(1)->find();
+            $last = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)->where('status', 'failed')->order([['rowid','DESC']])->limit(1)->find();
             if (is_array($last) && (ContextRecovery::retireFailedStagingUnlocked((string) $last['id'])
                 || ContextRecovery::releaseKnownNoProgressUnlocked((string) $last['id']))) {
                 $task = $db->table('gateway_tasks')->where('id', $taskId)->find();
@@ -1232,7 +1232,7 @@ final class TaskLedger
         $previous = $spec['previous_response_id'] ?? null;
         $prior = null;
         if (is_string($previous) && $previous !== '') {
-            $prior = $db->table('gateway_response_jobs')->where('id', $previous)->find();
+            $prior = $db->table('gateway_response_jobs_read')->where('id', $previous)->find();
             if (!is_array($prior)) throw new GatewayError('previous_response_not_found', 'previous_response_id 不存在或已清理。', 400);
             if ((string) ($prior['task_id'] ?? '') !== $taskId) {
                 throw new GatewayError('previous_response_scope_mismatch', 'previous_response_id 不属于当前任务/分支。', 409);
@@ -1256,7 +1256,7 @@ final class TaskLedger
                     }
                     $existingResponse = (string) ($existingTurn['response_id'] ?? '');
                     if ($existingResponse === '') throw new GatewayError('task_ledger_incomplete', '已有回合缺少 Response 绑定。', 503);
-                    $existingJob = $db->table('gateway_response_jobs')->where('id', $existingResponse)->find();
+                    $existingJob = $db->table('gateway_response_jobs_read')->where('id', $existingResponse)->find();
                     return [
                         'reused' => true,
                         'response_id' => $existingResponse,
@@ -1643,7 +1643,7 @@ final class TaskLedger
                     ->where('status', 'IN', ['submit_intent', 'submitted', 'running'])->find();
                 if ($candidate === false) throw new GatewayError('storage_unavailable', '恢复观察的回合状态暂不可读取。', 503);
                 $job = is_array($candidate)
-                    ? $db->table('gateway_response_jobs')->where('id', (string) $candidate['response_id'])->find() : null;
+                    ? $db->table('gateway_response_jobs_read')->where('id', (string) $candidate['response_id'])->find() : null;
                 if (is_array($candidate) && is_array($job)
                     && self::ownsCurrentGeneration($job, $candidate)
                     && $candidate['task_id'] === $surface['task_id'] && $candidate['epoch_id'] === $surface['epoch_id']
@@ -2465,8 +2465,8 @@ final class TaskLedger
             if (!$turnUpdate || $turnUpdate->rowCount() !== 1) {
                 throw new GatewayError('storage_unavailable', 'Connector 安全重试无法重置任务回合。', 503);
             }
+            $jobFields = ['prompt' => (string) $rotated['prompt']] + ($rotated['job_fields'] ?? []);
             $jobUpdate = $db->table('gateway_response_jobs')->where('id', $responseId)->where('status', (string)$job['status'])->update([
-                'prompt' => (string) $rotated['prompt'],
                 'epoch_id' => $newEpochId,
                 'surface_id' => $newSurfaceId,
                 'generation_id' => $generationId,
@@ -2485,10 +2485,11 @@ final class TaskLedger
                 'transport_final_effort' => null,
                 'transport_budget_json' => null,
                 'transport_decision_json' => null,
-            ] + ($rotated['job_fields'] ?? []));
+            ] + ResponsePayload::stateFields($jobFields));
             if (!$jobUpdate || $jobUpdate->rowCount() !== 1) {
                 throw new GatewayError('storage_unavailable', 'Connector 安全重试无法重置 Responses 传输状态。', 503);
             }
+            ResponsePayload::saveUnlocked($responseId, $jobFields);
             // Every retry owns a fresh page, including a no-start retry of an old-page delta.
             AttachmentStore::replaceResponseBindingsUnlocked($responseId,
                 AttachmentStore::selectForContext([], (string)($rotated['job_fields']['transport_context_json']
@@ -2540,7 +2541,7 @@ final class TaskLedger
             foreach ($turns as $turn) {
                 $responseId = (string) ($turn['response_id'] ?? '');
                 if ($responseId === '') continue;
-                $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+                $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
                 $surface = $db->table('gateway_browser_surfaces')->where('id', (string) $turn['surface_id'])->find();
                 if (!is_array($job) || !is_array($surface)) continue;
                 // Explicit stop recovery belongs to the stop observer, never the resend/resume queue.
@@ -2721,7 +2722,7 @@ final class TaskLedger
     /** Current durable execution identity used by the browser worker. */
     public static function execution(string $responseId): array
     {
-        $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         return self::executionLedger($job);
     }
 
@@ -3611,7 +3612,7 @@ final class TaskLedger
             $surface = $db->table('gateway_browser_surfaces')->where('id', $surfaceId)->find();
             if (!is_array($surface)) return;
             self::assertFence($surface, $incarnation, $fence);
-            $job = $responseId !== '' ? $db->table('gateway_response_jobs')->where('id', $responseId)->find() : null;
+            $job = $responseId !== '' ? $db->table('gateway_response_jobs_read')->where('id', $responseId)->find() : null;
             $path = (string) (parse_url($url, PHP_URL_PATH) ?: '/backend-api/');
             self::eventUnlocked(
                 (string) $surface['task_id'],
@@ -3806,7 +3807,7 @@ final class TaskLedger
                 ? SDB(null, 'medoo', 'sqlite')->table('gateway_browser_surfaces')->where('epoch_id', (string) $epoch['id'])->find() : null;
             $turn = SDB(null, 'medoo', 'sqlite')->table('gateway_task_turns')->where('task_id', (string) $task['id'])->order([['created_at', 'DESC']])->limit(1)->find();
             $turnCount = $db->table('gateway_task_turns')->where('task_id', (string) $task['id'])->count();
-            $firstRound = $db->table('gateway_response_jobs')->where('task_id', (string) $task['id'])
+            $firstRound = $db->table('gateway_response_jobs_read')->where('task_id', (string) $task['id'])
                 ->where('round_no', 1)->order([['created_at', 'DESC']])->limit(1)->select('context_json');
             $contextJson = is_array($firstRound) && is_array($firstRound[0] ?? null)
                 ? (string) ($firstRound[0]['context_json'] ?? '') : '';
@@ -3894,7 +3895,7 @@ final class TaskLedger
         $recentTurns = array_slice($turnRows, -8);
         if ($recentTurns === []) return ['turns' => [], 'limited' => false];
         $turnIds = array_map(static fn(array $turn): string => (string) $turn['id'], $recentTurns);
-        $firstRounds = $db->table('gateway_response_jobs')->where('task_id', $taskId)
+        $firstRounds = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)
             ->where('durable_turn_id', 'IN', $turnIds)->where('round_no', 1)
             ->select('durable_turn_id,context_json');
         $userByTurn = [];
@@ -4099,7 +4100,7 @@ final class TaskLedger
             $turn = $db->table('gateway_task_turns')->where('surface_id', (string) $surface['id'])
                 ->order([['rowid', 'DESC']])->limit(1)->find();
             if (!array_key_exists($taskId, $titleByTask)) {
-                $firstRound = $db->table('gateway_response_jobs')->where('task_id', $taskId)
+                $firstRound = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)
                     ->where('round_no', 1)->order([['created_at', 'ASC'], ['id', 'ASC']])
                     ->limit(1)->select('context_json');
                 $identity = is_array($firstRound) && is_array($firstRound[0] ?? null)
@@ -4280,7 +4281,7 @@ final class TaskLedger
     public static function observeNoToolFinal(string $responseId, string $markdown): void
     {
         Schema::transaction(static function () use ($responseId, $markdown): void {
-            $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $responseId)->find();
             if (!is_array($job) || empty($job['durable_turn_id'])) return;
             self::eventUnlocked((string) $job['task_id'], (string) $job['durable_turn_id'], $responseId,
                 !empty($job['surface_id']) ? (string) $job['surface_id'] : null, 'web_no_tool_final', [
@@ -4424,7 +4425,7 @@ final class TaskLedger
             $sameKey = $idempotencyKey !== null && $idempotencyKey === ($data['idempotency_key'] ?? null);
             if ($sameKey && (!$sameHash || !$scopeMatches)) throw new GatewayError('idempotency_conflict', '同一 Idempotency-Key 已用于不同请求。', 409);
             if (!$sameHash || !$scopeMatches || $event['task_id'] !== $taskId) continue;
-            $source = $db->table('gateway_response_jobs')->where('id', (string) $event['response_id'])->find();
+            $source = $db->table('gateway_response_jobs_read')->where('id', (string) $event['response_id'])->find();
             if (is_array($source) && $source['task_id'] === $taskId && $source['model'] === $spec['model']
                 && ($source['reasoning_effort'] ?? null) === ($spec['reasoning_effort'] ?? null)) {
                 if (!empty($data['mailbox_join']) || !empty($data['steering_join'])) {
@@ -4548,7 +4549,7 @@ final class TaskLedger
     private static function executionRowsUnlocked(string $responseId): array
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job) || empty($job['durable_turn_id']) || empty($job['surface_id'])) {
             throw new GatewayError('task_ledger_missing', 'Response 尚未绑定持久任务账本。', 503);
         }

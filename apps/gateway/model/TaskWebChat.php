@@ -247,11 +247,11 @@ final class TaskWebChat
         $physical = json_decode((string) $spec['context_json'], true, 128, JSON_THROW_ON_ERROR);
         $db = SDB(null, 'medoo', 'sqlite');
         $sourceId = (string) ($spec['previous_response_id'] ?? $spec['stopped_source_response_id'] ?? '');
-        $source = $sourceId !== '' ? $db->table('gateway_response_jobs')->where('id', $sourceId)->where('task_id', $chat['task_id'])->find() : null;
+        $source = $sourceId !== '' ? $db->table('gateway_response_jobs_read')->where('id', $sourceId)->where('task_id', $chat['task_id'])->find() : null;
         if (!is_array($source)) $source = ResponseJob::latestForTaskUnlocked($chat['task_id']);
         $recoverySource = null;
         if (!empty($spec['regular_recovery_source_response_id']) && !empty($spec['regular_recovery_source_task_id'])) {
-            $candidate = $db->table('gateway_response_jobs')
+            $candidate = $db->table('gateway_response_jobs_read')
                 ->where('id', (string) $spec['regular_recovery_source_response_id'])
                 ->where('task_id', (string) $spec['regular_recovery_source_task_id'])->find(
                     'id,task_id,operation_kind,request_hash,context_json,transport_context_json,budget_json,'
@@ -404,7 +404,7 @@ final class TaskWebChat
             || (!empty($spec['previous_response_id']) && $spec['previous_response_id'] !== $latest['id'])) return $spec;
 
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $latest['id'])->find(
+        $source = $db->table('gateway_response_jobs_read')->where('id', $latest['id'])->find(
             'id,task_id,context_json,output_text,durable_turn_id,surface_id,epoch_id,compaction_epoch,submitted_document_nonce');
         if (!is_array($source)) return $spec;
         $surface = $db->table('gateway_browser_surfaces')->where('id', $source['surface_id'])->find();
@@ -532,7 +532,7 @@ final class TaskWebChat
         $chat = self::state((string)$job['task_id']);
         if ($chat['mode'] !== 'regular' || empty($chat['conversation_id']) || empty($chat['account_key'])) return null;
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $job['previous_response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $job['previous_response_id'])->find();
         if (!is_array($source) || $source['status'] !== 'completed' || $source['round_kind'] !== 'tool_call'
             || $source['operation_kind'] !== 'response' || empty($source['submitted_document_nonce'])) return null;
         foreach (['task_id','durable_turn_id','epoch_id','surface_id','mcp_binding_id','command_id'] as $key) {
@@ -747,7 +747,7 @@ final class TaskWebChat
                 // Receipts or an interjection can advance before the first binding observation.
                 // Only the same capability or pinned steering source, task, turn and document
                 // may supply that original physical submission witness.
-                $submission = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $physicalResponseId)->find();
+                $submission = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $physicalResponseId)->find();
                 $sameCapability = is_array($submission) && !empty($submission['mcp_binding_id'])
                     && $submission['mcp_binding_id'] === $current['job']['mcp_binding_id'];
                 $steeringSource = false;
@@ -765,7 +765,7 @@ final class TaskWebChat
                     throw new GatewayError('CHATGPT_CHAT_IDENTITY_CHANGED', 'The saved Web chat identity could not be confirmed.', 409);
                 }
             }
-            $submissionProof = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')
+            $submissionProof = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')
                 ->where('id', $physicalResponseId)
                 ->find('prompt,submit_intent_at,submitted_document_nonce,baseline_users_json');
             if (!is_array($submissionProof)) {

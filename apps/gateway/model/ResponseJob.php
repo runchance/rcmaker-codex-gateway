@@ -21,7 +21,8 @@ final class ResponseJob
     public static function latestForTaskUnlocked(string $taskId, bool $metadataOnly = false): ?array
     {
         $fields = $metadataOnly ? 'id,model,reasoning_effort,status,round_kind,operation_kind,durable_turn_id,finished_at' : '*';
-        $statement = DB('medoo', 'sqlite')->query('SELECT ' . $fields . ' FROM gateway_response_jobs
+        $table = $metadataOnly ? 'gateway_response_jobs' : 'gateway_response_jobs_read';
+        $statement = DB('medoo', 'sqlite')->query('SELECT ' . $fields . ' FROM ' . $table . '
             WHERE task_id=:task AND rowid=(SELECT MAX(rowid) FROM gateway_response_jobs WHERE task_id=:task)', [':task'=>$taskId]);
         if (!$statement) throw new GatewayError('storage_unavailable', '任务时间线读取失败。', 503);
         try {
@@ -57,7 +58,7 @@ final class ResponseJob
         $joined = TaskLedger::joinedOperationalContextResponse($spec, $idempotencyKey, $settledNotice);
         if ($joined !== null) return self::get($joined) + ($settledNotice ? ['settled_subagent_notice_ack'=>true] : []);
         if ($idempotencyKey !== null) {
-            $existing = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('idempotency_key', $idempotencyKey)->find();
+            $existing = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('idempotency_key', $idempotencyKey)->find();
             if (is_array($existing)) {
                 if (!hash_equals((string) $existing['request_hash'], (string) $spec['request_hash'])) {
                     throw new GatewayError('idempotency_conflict', '同一 Idempotency-Key 已用于不同请求。', 409);
@@ -69,7 +70,7 @@ final class ResponseJob
         $requestIdentity = !empty($spec['turn_id']) || !empty($spec['thread_id']) || ($spec['client_id'] ?? '') !== 'responses'
             ? hash('sha256', $spec['task_key'] . '|' . ($spec['turn_id'] ?? '') . '|' . $spec['request_hash']) : null;
         if ($requestIdentity !== null) {
-            $existing = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('request_identity', $requestIdentity)->find();
+            $existing = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('request_identity', $requestIdentity)->find();
             if (is_array($existing)) return self::decode($existing);
         }
         // Codex may open a new temporary compaction thread for the same read-only
@@ -135,7 +136,7 @@ final class ResponseJob
             $joined = TaskLedger::joinedOperationalContextResponse($spec, $idempotencyKey, $settledNotice);
             if ($joined !== null) return $joined;
             if ($idempotencyKey !== null) {
-                $existing = $db->table('gateway_response_jobs')->where('idempotency_key', $idempotencyKey)->find();
+                $existing = $db->table('gateway_response_jobs_read')->where('idempotency_key', $idempotencyKey)->find();
                 if (is_array($existing)) {
                     if (!hash_equals((string) $existing['request_hash'], (string) $spec['request_hash'])) {
                         throw new GatewayError('idempotency_conflict', '同一 Idempotency-Key 已用于不同请求。', 409);
@@ -144,7 +145,7 @@ final class ResponseJob
                 }
             }
             if ($requestIdentity !== null) {
-                $existing = $db->table('gateway_response_jobs')->where('request_identity', $requestIdentity)->find();
+                $existing = $db->table('gateway_response_jobs_read')->where('request_identity', $requestIdentity)->find();
                 if (is_array($existing)) return (string) $existing['id'];
             }
             $spec = ContextHistory::demoteHistoricalToolOutputsUnlocked($spec);
@@ -173,7 +174,7 @@ final class ResponseJob
             if (empty($spec['receipt_model_switch'])) $spec = QuestionReply::prepareUnlocked($spec);
             $spec = SteeringContext::deferToolsUnlocked($spec);
             if (!empty($spec['operational_context_source_response_id'])) {
-                $source = $db->table('gateway_response_jobs')->where('id', (string) $spec['operational_context_source_response_id'])->find();
+                $source = $db->table('gateway_response_jobs_read')->where('id', (string) $spec['operational_context_source_response_id'])->find();
                 $settledNotice = !empty($spec['settled_subagent_notice']);
                 TaskLedger::queueOperationalContextUnlocked($source, $spec['operational_context_updates'],
                     (string) $spec['request_hash'], $idempotencyKey, !empty($spec['mailbox_context_join']),
@@ -238,7 +239,7 @@ final class ResponseJob
                 $contextTaskId = 'task_' . substr((string) $spec['task_key'], 0, 24);
                 $historyJob = null;
                 if (!empty($spec['previous_response_id'])) {
-                    $historyJob = $db->table('gateway_response_jobs')->where('id', (string) $spec['previous_response_id'])
+                    $historyJob = $db->table('gateway_response_jobs_read')->where('id', (string) $spec['previous_response_id'])
                         ->where('task_id', $contextTaskId)->find();
                 }
                 if (!is_array($historyJob)) {
@@ -351,7 +352,7 @@ final class ResponseJob
             $attachments = AttachmentStore::selectForContext((array) ($spec['attachments'] ?? []), $attachmentContext);
             $prior = null;
             if (!empty($spec['previous_response_id'])) {
-                $prior = $db->table('gateway_response_jobs')->where('id', (string) $spec['previous_response_id'])->find();
+                $prior = $db->table('gateway_response_jobs_read')->where('id', (string) $spec['previous_response_id'])->find();
             }
             // All logical tool rounds belong to one physical submission and share its delimiter.
             $marker = !empty($spec['tool_outputs']) && empty($spec['steering_restart']) && is_array($prior)
@@ -398,15 +399,19 @@ final class ResponseJob
             [$prompt, $transportContext, $budget, $inputTokens] = NativeAgentAssignment::projectUnlocked(
                 $spec, $prompt, $transportContext, $budget, $inputTokens, $contextTokens, $attachmentTokens, $budgetContext);
             $roundInfo = $bridge;
+            $payload = [
+                'prompt' => $prompt,
+                'context_json' => $spec['full_context_json'] ?? $spec['context_json'],
+                'transport_context_json' => $transportContext,
+                'tool_environment_json' => $bridge['tool_environment_json'] ?? $spec['tool_environment_json'] ?? null,
+            ];
             if (!$db->table('gateway_response_jobs')->add([
                 'id' => $responseId,
                 'item_id' => $itemId,
                 'idempotency_key' => $idempotencyKey,
                 'request_hash' => $spec['request_hash'],
                 'model' => $spec['model'],
-                'prompt' => $prompt,
-                'context_json' => $spec['full_context_json'] ?? $spec['context_json'],
-                'transport_context_json' => $transportContext,
+                'prompt' => '',
                 'rolling_source_response_id' => $spec['rolling_source_response_id'] ?? null,
                 'checkpoint_marker' => $marker,
                 'request_identity' => $requestIdentity,
@@ -435,13 +440,13 @@ final class ResponseJob
                 'command_id' => $bridge['is_continuation'] && is_array($prior) ? $prior['command_id'] : null,
                 'mcp_binding_id' => $bridge['binding_id'],
                 'tool_environment_hash' => $bridge['tool_environment_hash'] ?? $spec['tool_environment_hash'] ?? null,
-                'tool_environment_json' => $bridge['tool_environment_json'] ?? $spec['tool_environment_json'] ?? null,
                 'round_kind' => 'text',
                 'status' => 'queued',
                 'created_at' => $created,
             ])) {
                 throw new GatewayError('storage_unavailable', 'Responses 请求无法保存。', 503);
             }
+            ResponsePayload::saveUnlocked($responseId, $payload);
             AttachmentStore::bindResponseUnlocked($responseId, $attachments);
             if (((!empty($spec['steering_restart']) && (array) ($spec['steering_messages'] ?? []) !== [])
                 || !empty($spec['budget']['deferred_model_selection']))
@@ -509,7 +514,7 @@ final class ResponseJob
         $turn = $db->table('gateway_task_turns')->where('task_id', $taskId)
             ->where('client_turn_id', (string) $spec['turn_id'])->find();
         if (!is_array($turn) || empty($turn['response_id'])) return null;
-        $failed = $db->table('gateway_response_jobs')->where('id', (string) $turn['response_id'])
+        $failed = $db->table('gateway_response_jobs_read')->where('id', (string) $turn['response_id'])
             ->where('task_id', $taskId)->where('turn_id', (string) $spec['turn_id'])
             ->where('durable_turn_id', (string) $turn['id'])->where('status', 'failed')->find();
         if (!is_array($failed) || ($task['status'] !== 'needs_attention'
@@ -544,7 +549,7 @@ final class ResponseJob
         $ledger = TaskLedger::recoverInterrupted();
         $safeQueued = 0;
         foreach ($ledger['safe_queued'] as $responseId) {
-            $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find('status,command_id');
             if (!is_array($row) || !in_array((string) $row['status'], ['queued', 'running'], true)) continue;
             $commandId = (int) ($row['command_id'] ?? 0);
             $command = $commandId > 0
@@ -560,7 +565,7 @@ final class ResponseJob
             self::fail($responseId, 'RECOVERY_OUTCOME_UNKNOWN', '应用重启后无法确认上一网页提交结果；为避免重复发送，本次不会自动重试。');
         }
         foreach ($ledger['resume'] as $responseId) {
-            $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find('status');
             if (!is_array($row) || (string) $row['status'] !== 'running') continue;
             $commandId = self::enqueueBrowserTurn($responseId, true);
             $updated = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->where('status', 'running')->update(['command_id' => $commandId]);
@@ -568,7 +573,8 @@ final class ResponseJob
         }
 
         // Migration compatibility for any pre-v5 active row that has no durable task binding.
-        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('status', 'IN', ['queued', 'running'])->select();
+        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('status', 'IN', ['queued', 'running'])
+            ->where('task_id', null)->select('id,task_id,status,command_id');
         if ($rows === false) throw new GatewayError('storage_unavailable', 'Responses 恢复状态暂不可读取。', 503);
         $browser = BrowserState::state();
         $failed = 0;
@@ -607,7 +613,7 @@ final class ResponseJob
 
     public static function get(string $responseId): array
     {
-        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($row)) throw new GatewayError('response_not_found', 'Responses 请求不存在。', 404);
         return self::decode($row);
     }
@@ -615,7 +621,12 @@ final class ResponseJob
     /** Internal browser-worker view. Prompt is intentionally excluded from public API snapshots. */
     public static function execution(string $responseId): array
     {
-        $row = self::row($responseId);
+        $row = self::row($responseId, 'id,item_id,model,prompt,request_hash,continuation_source_response_id,submitted_document_nonce,'
+            . 'budget_json,operation_kind,browser_owner_key,browser_lease_key,thread_id,turn_id,reasoning_effort,compaction_epoch,'
+            . 'task_id,epoch_id,durable_turn_id,surface_id,generation_id,submit_intent_at,accepted_at,output_text,checkpoint_marker,'
+            . 'baseline_users_json,baseline_assistants_json,status,command_id,round_kind,mcp_binding_id,browser_prefix,previous_response_id,'
+            . 'transport_transaction_id,transport_parts_total,transport_stage_sent,transport_stage_acked,transport_stage_effort,'
+            . 'transport_final_effort,transport_budget_json,transport_decision_json');
         return [
             'id' => (string) $row['id'],
             'item_id' => (string) $row['item_id'],
@@ -747,7 +758,7 @@ final class ResponseJob
         $selection = ['model'=>\support\browser\ChatGptTransport::physicalModel($mode),
             'effort'=>(string) $mode['effort'], 'purpose'=>(string) ($mode['purpose'] ?? 'task')];
         Schema::transaction(static function () use ($responseId, $selection): void {
-            $row = self::row($responseId);
+            $row = self::row($responseId, 'status');
             if ((string) $row['status'] !== 'running') throw new GatewayError('response_state_invalid',
                 '只能记录运行中回合的实际发送模型。', 409);
             $updated = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)
@@ -771,7 +782,8 @@ final class ResponseJob
             throw new GatewayError('multipart_state_invalid', 'Multipart 事务参数无效。', 500);
         }
         Schema::transaction(function () use ($responseId, $transactionId, $partsTotal, $stageEffort, $finalEffort, $transportBudget): void {
-            $row = self::row($responseId);
+            $row = self::row($responseId, 'status,operation_kind,transport_transaction_id,transport_parts_total,transport_stage_effort,'
+                . 'transport_final_effort,transport_budget_json,submit_intent_at,accepted_at');
             if ((string) $row['status'] !== 'running') throw new GatewayError('response_state_invalid', 'Multipart 事务只能绑定到运行中的 Responses。', 409);
             $compact = in_array((string) ($row['operation_kind'] ?? 'response'), ['compact_v1', 'compact_v2'], true);
             $transportJson = $transportBudget === null ? null : json_encode($transportBudget, JSON_THROW_ON_ERROR);
@@ -816,7 +828,8 @@ final class ResponseJob
     public static function multipartStageIntent(string $responseId, int $stage, ?string $webText = null): void
     {
         Schema::transaction(function () use ($responseId, $stage, $webText): void {
-            $row = self::row($responseId);
+            $row = self::row($responseId,'id,task_id,durable_turn_id,physical_selection_json,status,transport_parts_total,'
+                . 'transport_stage_sent,transport_stage_acked');
             $total = (int) ($row['transport_parts_total'] ?? 0);
             $sent = (int) ($row['transport_stage_sent'] ?? 0);
             $acked = (int) ($row['transport_stage_acked'] ?? 0);
@@ -840,7 +853,7 @@ final class ResponseJob
     public static function multipartStageAcknowledged(string $responseId, int $stage): void
     {
         Schema::transaction(function () use ($responseId, $stage): void {
-            $row = self::row($responseId);
+            $row = self::row($responseId,'status,transport_stage_sent,transport_stage_acked');
             $acked = (int) ($row['transport_stage_acked'] ?? 0);
             if ($acked >= $stage) return;
             if ((string) $row['status'] !== 'running'
@@ -1514,7 +1527,7 @@ final class ResponseJob
         if (!is_array($turn) || !in_array((string) $turn['status'],
             ['queued', 'submit_intent', 'submitted', 'running'], true)
             || (string) $turn['request_hash'] === (string) ($spec['request_hash'] ?? '')) return false;
-        $source = $db->table('gateway_response_jobs')->where('id', (string) $turn['response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', (string) $turn['response_id'])->find();
         $previous = (string) ($spec['previous_response_id'] ?? '');
         if (is_array($source) && (!empty($spec['input_is_delta']) || ($previous !== '' && count($messages) === 1))) {
             // Read-only preflight; the reservation normalizer repeats this owned selection.
@@ -1565,9 +1578,10 @@ final class ResponseJob
             && (!empty($page['editor_ready']) || (int) ($browser['setup_completed'] ?? 0) === 1);
     }
 
-    private static function row(string $responseId): array
+    /** Read the exact projection required by the operation on the owned response. */
+    private static function row(string $responseId, string $fields = '*'): array
     {
-        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $responseId)->find($fields);
         if (!is_array($row)) throw new GatewayError('response_not_found', 'Responses 请求不存在。', 404);
         return $row;
     }
@@ -1633,7 +1647,7 @@ final class ResponseJob
     {
         $row['response'] = $row['response_json'] === null ? null : json_decode((string) $row['response_json'], true, 64, JSON_THROW_ON_ERROR);
         $row['error'] = $row['error_json'] === null ? null : json_decode((string) $row['error_json'], true, 64, JSON_THROW_ON_ERROR);
-        unset($row['response_json'], $row['error_json'], $row['prompt'], $row['request_hash'], $row['idempotency_key']);
+        unset($row['rowid'], $row['response_json'], $row['error_json'], $row['prompt'], $row['request_hash'], $row['idempotency_key']);
         return $row;
     }
 

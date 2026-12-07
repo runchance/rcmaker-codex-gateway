@@ -96,7 +96,7 @@ final class LunaCheckpoint
         $context = json_decode($full, true, 128, JSON_THROW_ON_ERROR);
         $db = SDB(null, 'medoo', 'sqlite');
         $taskId = 'task_' . substr($spec['task_key'], 0, 24);
-        $last = $db->table('gateway_response_jobs')->where('task_id', $taskId)->where('status', 'completed')
+        $last = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)->where('status', 'completed')
             ->where('round_kind', 'text')->order([['rowid', 'DESC']])->limit(1)->find();
         if (!is_array($last) || $last['model'] !== $spec['model'] || $last['operation_kind'] !== 'response'
             || $last['reasoning_effort'] !== ($spec['reasoning_effort'] ?? null)

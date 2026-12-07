@@ -102,7 +102,7 @@ final class ToolBroker
         if ($outputs === [] || $sourceId === '') return;
         $db = SDB(null, 'medoo', 'sqlite');
         $taskId = 'task_' . substr((string) $spec['task_key'], 0, 24);
-        $source = $db->table('gateway_response_jobs')->where('id', $sourceId)->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $sourceId)->find();
         if (!is_array($source) || (string) $source['task_id'] !== $taskId
             || (string) $source['status'] !== 'completed' || (string) $source['round_kind'] !== 'tool_call'
             || (string) $source['operation_kind'] !== 'response'
@@ -162,7 +162,7 @@ final class ToolBroker
         if ($outputs === []) return null;
         $db = SDB(null, 'medoo', 'sqlite');
         $sourceId = (string) ($spec['previous_response_id'] ?? '');
-        $source = $sourceId === '' ? null : $db->table('gateway_response_jobs')->where('id', $sourceId)->find();
+        $source = $sourceId === '' ? null : $db->table('gateway_response_jobs_read')->where('id', $sourceId)->find();
         if (!is_array($source) || (string) $source['task_id'] !== $taskId
             || (string) $source['status'] !== 'completed' || (string) $source['round_kind'] !== 'tool_call'
             || (string) $source['operation_kind'] !== 'response'
@@ -264,7 +264,7 @@ final class ToolBroker
             || empty($candidate['current_response_id']) || empty($candidate['turn_id'])) return false;
 
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', (string) $candidate['current_response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', (string) $candidate['current_response_id'])->find();
         $turn = $db->table('gateway_task_turns')->where('id', (string) $candidate['turn_id'])->find();
         if (!is_array($job) || !is_array($turn)
             || (string) $job['task_id'] !== (string) $candidate['task_id']
@@ -359,7 +359,7 @@ final class ToolBroker
         if ($outputs === [] && ((!empty($spec['steering_restart'])
             && (array) ($spec['steering_messages'] ?? []) !== []) || !empty($spec['mailbox_context_restart']))) {
             $prior = $previous !== ''
-                ? $db->table('gateway_response_jobs')->where('id', $previous)->find() : null;
+                ? $db->table('gateway_response_jobs_read')->where('id', $previous)->find() : null;
             if (!is_array($prior) || (string) ($prior['durable_turn_id'] ?? '') !== $turnId
                 || (!in_array((string) ($prior['status'] ?? ''), ['queued', 'running'], true)
                     && !(!empty($spec['mailbox_context_restart']) && $prior['status'] === 'completed'
@@ -384,7 +384,7 @@ final class ToolBroker
             if ($previous === '') {
                 throw new GatewayError('tool_output_without_previous_response', '工具结果必须续接产生该调用的 previous_response_id。', 400);
             }
-            $prior = $db->table('gateway_response_jobs')->where('id', $previous)->find();
+            $prior = $db->table('gateway_response_jobs_read')->where('id', $previous)->find();
             if (!is_array($prior) || empty($prior['mcp_binding_id']) || (string) ($prior['round_kind'] ?? '') !== 'tool_call') {
                 throw new GatewayError('tool_output_without_call', 'previous_response_id 没有可接收结果的工具调用。', 409);
             }
@@ -462,7 +462,7 @@ final class ToolBroker
                     || self::activeCountUnlocked((string) $existing['id']) !== 0) {
                     throw new GatewayError('tool_binding_already_exists', '当前 Codex 回合已经绑定工具能力。', 409);
                 }
-                $prior = $db->table('gateway_response_jobs')->where('id', $previous)->find();
+                $prior = $db->table('gateway_response_jobs_read')->where('id', $previous)->find();
                 if (!is_array($prior) || (string) $prior['durable_turn_id'] !== $turnId
                     || (string) $prior['round_kind'] !== 'text' || (string) $prior['status'] !== 'completed') {
                     throw new GatewayError('tool_binding_already_exists', '旧连接器仅能在已完成文本回合后换新。', 409);
@@ -757,7 +757,7 @@ final class ToolBroker
     private static function prepareFreshPageRetryContext(string $responseId, ?bool $regular, bool $capacity = false): ?array
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job) || $job['operation_kind'] !== 'response' || empty($job['mcp_binding_id'])) return null;
         $mode = TaskWebChat::state((string)$job['task_id'])['mode'];
         $regular ??= $mode === 'regular';
@@ -936,7 +936,7 @@ final class ToolBroker
             ->where('event_type', 'connector_no_start_retry_prepared')->order([['id','DESC']])->limit(1)->find();
         $cause = is_array($event) ? json_decode((string)$event['data_json'], true) : null;
         if (!in_array($cause['cause'] ?? '', ['conversation_capacity_exhausted','regular_stream_recovery_exhausted'], true)) return null;
-        $job = $db->table('gateway_response_jobs')->where('id', $previous['id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $previous['id'])->find();
         $binding = is_array($job) ? $db->table('gateway_mcp_bindings')->where('id', $job['mcp_binding_id'])->find() : null;
         $turn = is_array($job) ? $db->table('gateway_task_turns')->where('id', $job['durable_turn_id'])->find() : null;
         if (!is_array($binding) || !is_array($turn) || $job['operation_kind'] !== 'response'
@@ -1072,7 +1072,7 @@ final class ToolBroker
             ->order([['id','DESC']])->limit(1)->find('data_json');
         $cause = is_array($event) ? json_decode((string)$event['data_json'], true) : null;
         if (!in_array($cause['cause'] ?? '', ['conversation_capacity_exhausted','regular_stream_recovery_exhausted'], true)) return false;
-        $previous = $db->table('gateway_response_jobs')->where('id', $previous['id'])->find();
+        $previous = $db->table('gateway_response_jobs_read')->where('id', $previous['id'])->find();
         if (!is_array($previous)) return false;
         $oldBinding = $db->table('gateway_mcp_bindings')->where('id', $previous['mcp_binding_id'])->find();
         $binding = $db->table('gateway_mcp_bindings')->where('id', $job['mcp_binding_id'])->find();
@@ -1093,8 +1093,8 @@ final class ToolBroker
         $attachments = AttachmentStore::selectForContext([], $prepared['spec']['transport_context_json']);
         return Schema::transaction(static function () use ($job, $previous, $oldHash, $prepared, $attachments): bool {
             $db = SDB(null, 'medoo', 'sqlite');
-            $current = $db->table('gateway_response_jobs')->where('id', $job['id'])->find();
-            $prior = $db->table('gateway_response_jobs')->where('id', $previous['id'])->find();
+            $current = $db->table('gateway_response_jobs_read')->where('id', $job['id'])->find();
+            $prior = $db->table('gateway_response_jobs_read')->where('id', $previous['id'])->find();
             $old = is_array($prior) ? $db->table('gateway_mcp_bindings')->where('id', $prior['mcp_binding_id'])->find() : null;
             $turn = $db->table('gateway_task_turns')->where('id', $job['durable_turn_id'])->find();
             $chat = TaskWebChat::state((string)$job['task_id']);
@@ -1111,9 +1111,10 @@ final class ToolBroker
             if (!is_array($rotated)) return false;
             $prompt = TaskWebChat::withInitialBindingMarker($rotated['prompt'], $job['id'], $job['task_id']);
             $updated = $db->table('gateway_response_jobs')->where('id', $job['id'])->where('status', 'running')
-                ->update(['prompt'=>$prompt] + $rotated['job_fields']);
+                ->update(ResponsePayload::stateFields($rotated['job_fields']));
             if (!$updated || $updated->rowCount() !== 1) throw new GatewayError('storage_unavailable',
                 'The unsent regular-chat working context could not be saved.', 503);
+            ResponsePayload::saveUnlocked($job['id'], ['prompt'=>$prompt] + $rotated['job_fields']);
             AttachmentStore::replaceResponseBindingsUnlocked($job['id'], $attachments);
             self::eventUnlocked($job['task_id'], $job['durable_turn_id'], $job['id'],
                 'regular_replacement_history_selected', ['source_response_id'=>$prior['id'],
@@ -1226,7 +1227,7 @@ final class ToolBroker
             return null;
         }
         $newToken = self::opaque('turn');
-        $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job)) throw new GatewayError('response_not_found', '任务恢复源记录不存在。', 404);
         $environment = json_decode($binding['tool_environment_json'], true, 128, JSON_THROW_ON_ERROR);
         $context = self::retryContextSource($job, $newOrdinaryChat || !empty($preparedRetryContext['capacity']));
@@ -1319,7 +1320,7 @@ final class ToolBroker
     public static function prepareReadOnlyCompactionReplayUnlocked(array $job, bool $missingPageObserved = false): ?array
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $current = $db->table('gateway_response_jobs')->where('id', (string) ($job['id'] ?? ''))->find();
+        $current = $db->table('gateway_response_jobs_read')->where('id', (string) ($job['id'] ?? ''))->find();
         if (!is_array($current)) return null;
         foreach (['task_id', 'durable_turn_id', 'surface_id', 'epoch_id', 'compact_id', 'status'] as $field) {
             if (($job[$field] ?? null) !== ($current[$field] ?? null)) return null;
@@ -1421,7 +1422,7 @@ final class ToolBroker
         if ($binding['status'] !== 'awaiting_start' || $binding['sent_at'] === null
             || $binding['started_at'] !== null || self::invocationCountUnlocked((string)$binding['id']) === 0) return false;
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $binding['current_response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $binding['current_response_id'])->find();
         if (!is_array($job) || $job['status'] !== 'running' || $job['mcp_binding_id'] !== $binding['id']) return false;
         $receiptJob = $job;
         if (SteeringContext::isDelta($job)) {
@@ -1607,7 +1608,7 @@ final class ToolBroker
     /** Existing SQLite source, never an arbitrary task ID supplied by the web model. */
     private static function contextReaderJob(array $binding): ?array
     {
-        $job=SDB(null,'medoo','sqlite')->table('gateway_response_jobs')->where('id',$binding['current_response_id'])->find();
+        $job=SDB(null,'medoo','sqlite')->table('gateway_response_jobs_read')->where('id',$binding['current_response_id'])->find();
         if (!is_array($job)||$job['task_id']!==$binding['task_id']) return null;
         return TaskContext::enabled(json_decode($job['budget_json'],true)?:[],json_decode($binding['tool_environment_json'],true)?:[]) ? $job : null;
     }
@@ -1747,7 +1748,7 @@ final class ToolBroker
             if (is_array(self::activeCompactionCheckpointUnlocked($binding, $currentResponseId))) {
                 return ['ok' => true, 'paused' => true, 'instruction' => ContextCompaction::activeCompactionInstruction()];
             }
-            $job = $db->table('gateway_response_jobs')->where('id', $currentResponseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $currentResponseId)->find();
             if (is_array($job)) {
                 $updates = TaskLedger::pendingOperationalContextUnlocked($job);
                 foreach ($updates['messages'] as $message) {
@@ -2053,7 +2054,7 @@ final class ToolBroker
     public static function sealInvocationBatchUnlocked(string $responseId, array $invocationIds): void
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job) || (string) $job['status'] !== 'running') {
             throw new GatewayError('tool_round_closed', '宿主工具批次所属的 Responses 回合已关闭。', 409);
         }
@@ -2473,7 +2474,7 @@ final class ToolBroker
             if ((string)$binding['status'] !== 'running'
                 || (string)$binding['task_id'] !== (string)$ledger['job']['task_id']
                 || (string)$binding['turn_id'] !== (string)$ledger['turn']['id']) return false;
-            $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
             if (!is_array($job) || (string)$job['status'] !== 'running'
                 || (string)$job['round_kind'] !== 'text' || (string)$job['operation_kind'] !== 'response'
                 || (string)$job['task_id'] !== (string)$binding['task_id']
@@ -2719,7 +2720,7 @@ final class ToolBroker
             || empty($call['delivered_at']) || empty($call['completed_at'])
             || empty($call['response_id'])) return false;
         $db = SDB(null, 'medoo', 'sqlite');
-        $older = $db->table('gateway_response_jobs')->where('id', $call['response_id'])->find();
+        $older = $db->table('gateway_response_jobs_read')->where('id', $call['response_id'])->find();
         if (!is_array($older) || $older['task_id'] !== $source['task_id']
             || $older['durable_turn_id'] !== $source['durable_turn_id']
             || $older['mcp_binding_id'] !== $source['mcp_binding_id']
@@ -2760,7 +2761,7 @@ final class ToolBroker
         if ($binding['current_response_id'] !== $job['id'] || $binding['task_id'] !== $job['task_id']
             || self::activeCompactionCheckpointUnlocked($binding, (string)$job['id'], (string)$job['previous_response_id']) === null) return [];
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $job['previous_response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $job['previous_response_id'])->find();
         if (!is_array($source) || $source['task_id'] !== $job['task_id']
             || $source['mcp_binding_id'] !== $binding['id'] || $source['durable_turn_id'] !== $job['durable_turn_id']) return [];
         $rows = $db->table('gateway_tool_invocations')->where('binding_id', $binding['id'])
@@ -2905,7 +2906,7 @@ final class ToolBroker
         if (preg_match('/\AScript running with cell ID ([A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)\r?\nWall time [^\r\n]+\r?\nOutput:\r?\n/', $header, $match) !== 1
             || strlen($match[1]) > 128) return null;
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $binding['current_response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $binding['current_response_id'])->find();
         $chat = TaskWebChat::state((string) $binding['task_id']);
         if (($job['operation_kind'] ?? '') !== 'response' || ($chat['mode'] ?? '') !== 'regular'
             || empty($chat['conversation_id'])) return null;
@@ -3069,7 +3070,7 @@ final class ToolBroker
             || $binding['task_id'] !== $job['task_id'] || $binding['turn_id'] !== $job['durable_turn_id']
             || self::activeCompactionCheckpointUnlocked($binding, $responseId, $job['previous_response_id']) === null) return null;
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $job['previous_response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $job['previous_response_id'])->find();
         if (!is_array($source) || $source['status'] !== 'completed' || $source['round_kind'] !== 'tool_call'
             || $source['operation_kind'] !== 'response' || $source['durable_turn_id'] !== $binding['turn_id']
             || $source['epoch_id'] !== $job['epoch_id'] || $source['model'] !== $job['model']
@@ -3334,7 +3335,7 @@ final class ToolBroker
             || self::activeCountUnlocked((string) $binding['id']) !== 0) return null;
         $db = SDB(null, 'medoo', 'sqlite');
         $chat = TaskWebChat::state((string) $binding['task_id']);
-        $source = $db->table('gateway_response_jobs')->where('id', $previousResponseId)->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $previousResponseId)->find();
         if (($chat['mode'] ?? '') !== 'regular' || empty($chat['conversation_id'])
             || !is_array($source) || (string) $source['task_id'] !== (string) $binding['task_id']
             || (string) $source['durable_turn_id'] !== (string) $binding['turn_id']
@@ -3636,7 +3637,7 @@ final class ToolBroker
         $db = SDB(null, 'medoo', 'sqlite');
         $source = $db->table('gateway_response_jobs')->where('id', (string)$call['response_id'])
             ->find('id,task_id,durable_turn_id,mcp_binding_id,epoch_id,surface_id,round_no,status,round_kind,operation_kind');
-        $handoff = $db->table('gateway_response_jobs')->where('id', $handoffId)
+        $handoff = $db->table('gateway_response_jobs_read')->where('id', $handoffId)
             ->find('id,task_id,durable_turn_id,mcp_binding_id,epoch_id,surface_id,round_no,status,operation_kind,previous_response_id,transport_context_json,context_json');
         if (!is_array($source) || !is_array($handoff)
             || (string)$source['status'] !== 'completed' || (string)$source['round_kind'] !== 'tool_call'
@@ -3724,7 +3725,7 @@ final class ToolBroker
             || (string)$source['task_id'] !== (string)$binding['task_id']
             || (string)$source['durable_turn_id'] !== (string)$binding['turn_id']
             || (string)$source['mcp_binding_id'] !== (string)$binding['id']) return false;
-        $next = $db->table('gateway_response_jobs')->where('previous_response_id', (string)$source['id'])
+        $next = $db->table('gateway_response_jobs_read')->where('previous_response_id', (string)$source['id'])
             ->where('task_id', (string)$source['task_id'])->where('durable_turn_id', (string)$source['durable_turn_id'])
             ->where('mcp_binding_id', (string)$source['mcp_binding_id'])->where('status', 'completed')
             ->where('operation_kind', 'response')->order([['rowid', 'ASC']])->limit(1)
@@ -4210,7 +4211,7 @@ final class ToolBroker
     {
         $responseId = self::currentResponseForToken($token);
         $binding = self::bindingByTokenUnlocked($token);
-        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find('context_json');
+        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $responseId)->find('context_json');
         $contextJson = is_string($row) ? $row : (is_array($row) ? ($row['context_json'] ?? null) : null);
         if (!is_string($contextJson) || $contextJson === '') return null;
         $blocks = array_filter([
@@ -4426,7 +4427,7 @@ final class ToolBroker
             $currentId = $bindingRows[0]['current_response_id'] ?? '';
             $jobRows = $db->table('gateway_response_jobs')->where('id', $currentId)->select('operation_kind');
             if (in_array($jobRows[0]['operation_kind'] ?? '', ['compact_v1','compact_v2'], true)) {
-                $job = $db->table('gateway_response_jobs')->where('id', $currentId)->find();
+                $job = $db->table('gateway_response_jobs_read')->where('id', $currentId)->find();
                 if (is_array($job)) $covered = array_fill_keys(array_column(self::retainedCompactionFailedWaitReceiptsUnlocked($job), 'call_id'), true);
             }
         }
@@ -4909,7 +4910,7 @@ final class ToolBroker
         $ids = array_column($outputs, 'call_id');
         foreach ($unknown as $call) if (!in_array($call['call_id'], $ids, true)) return false;
         $sourceId = (string) ($unknown[0]['response_id'] ?? '');
-        $source = $db->table('gateway_response_jobs')->where('id', $sourceId)->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $sourceId)->find();
         $binding = is_array($source) ? $db->table('gateway_mcp_bindings')->where('id', $source['mcp_binding_id'])->find() : null;
         $turn = is_array($source) ? $db->table('gateway_task_turns')->where('id', $source['durable_turn_id'])->find() : null;
         $surface = is_array($source) ? $db->table('gateway_browser_surfaces')->where('id', $source['surface_id'])->find() : null;
@@ -5031,7 +5032,7 @@ final class ToolBroker
         $collect((string)($job['prompt'] ?? ''));
         if ($tokens === []) {
             $statement = DB('medoo', 'sqlite')->query(
-                'SELECT prompt FROM gateway_response_jobs WHERE durable_turn_id=:turn AND id<>:response ORDER BY rowid DESC',
+                'SELECT prompt FROM gateway_response_jobs_read WHERE durable_turn_id=:turn AND id<>:response ORDER BY rowid DESC',
                 [':turn'=>(string)$job['durable_turn_id'], ':response'=>$responseId]
             );
             if (!$statement) throw new GatewayError('storage_unavailable', '任务原始工具令牌暂不可读取。', 503);

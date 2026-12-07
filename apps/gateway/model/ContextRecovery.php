@@ -114,7 +114,7 @@ final class ContextRecovery
     public static function canRetryFailedBeforeCommitUnlocked(string $responseId): bool
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job) || $job['status'] !== 'failed'
             || !in_array($job['operation_kind'], ['response', 'compact_v1', 'compact_v2'], true)
             || $job['submit_intent_at'] !== null || $job['accepted_at'] !== null
@@ -184,7 +184,7 @@ final class ContextRecovery
     public static function releaseKnownNoProgressUnlocked(string $responseId): bool
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job) || $job['status'] !== 'failed') return false;
         $error = json_decode((string)$job['error_json'], true);
         if (($error['error']['code'] ?? '') !== 'continuation_no_progress') return false;
@@ -348,7 +348,7 @@ final class ContextRecovery
     {
         if (($spec['tool_outputs'] ?? []) !== []) return $budget;
         $taskId = 'task_' . substr((string) $spec['task_key'], 0, 24);
-        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('task_id', $taskId)
+        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('task_id', $taskId)
             ->where('gateway_response_jobs.model', $spec['model'])->where('reasoning_effort', $spec['reasoning_effort'] ?? null)
             ->where('status', 'failed')->order([['rowid','DESC']])->limit(8)
             ->select('id,error_json,budget_json,prompt,transport_parts_total,transport_stage_sent');
@@ -462,7 +462,7 @@ final class ContextRecovery
         // the durable repair must not turn a temporary upstream limit into an API failure.
         return Schema::transaction(static function () use ($responseId, $code, $staging, $missingModel): ?array {
             $db = SDB(null, 'medoo', 'sqlite');
-            $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
             $readOnlyFallback = is_array($job) && $job['operation_kind'] !== 'response' && $code === 'CHATGPT_SURFACE_MISSING';
             $stagingCompact = is_array($job) && $staging && $job['operation_kind'] === 'compact_v2';
             $lostStaging = $code === 'CHATGPT_SURFACE_MISSING' && ($job['operation_kind'] ?? '') === 'response'
@@ -726,7 +726,7 @@ final class ContextRecovery
     public static function retireFailedStagingUnlocked(string $responseId): bool
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $job = $db->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job) || $job['status'] !== 'failed') return false;
         $error = json_decode((string) $job['error_json'], true);
         $code = (string)($error['error']['code'] ?? '');

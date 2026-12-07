@@ -342,7 +342,7 @@ final class AttachmentStore
             if ($archived === false) throw new GatewayError('storage_unavailable', '无法读取检查点校验凭证，请稍后重试。', 503);
             if (is_array($archived)) continue;
             $inResponse = $db->query(
-                'SELECT 1 FROM gateway_response_jobs WHERE prompt LIKE :n1 OR context_json LIKE :n2 OR transport_context_json LIKE :n3 LIMIT 1',
+                'SELECT 1 FROM gateway_response_jobs_read WHERE prompt LIKE :n1 OR context_json LIKE :n2 OR transport_context_json LIKE :n3 LIMIT 1',
                 [':n1'=>$needle, ':n2'=>$needle, ':n3'=>$needle]
             )->fetchColumn();
             if ($inResponse !== false) continue;

@@ -16,7 +16,7 @@ final class SteeringContext
         $messages = (array) ($spec['steering_messages'] ?? []);
         if ($messages === [] || empty($spec['previous_response_id'])) return $spec;
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $spec['previous_response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $spec['previous_response_id'])->find();
         if (!is_array($source) || empty($source['mcp_binding_id'])) return $spec;
         $settling = array_column((array) ($spec['tool_outputs'] ?? []), 'call_id');
         $rows = $db->table('gateway_tool_invocations')->where('binding_id', $source['mcp_binding_id'])
@@ -75,9 +75,9 @@ final class SteeringContext
     {
         if (TaskWebChat::boundSpec($spec) !== null) return TaskWebChat::prepareContinuationUnlocked($spec);
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', (string) ($spec['stopped_source_response_id'] ?? $spec['previous_response_id']))->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', (string) ($spec['stopped_source_response_id'] ?? $spec['previous_response_id']))->find();
         if (is_array($source) && self::isDelta($source) && empty($source['submit_intent_at'])) {
-            $source = $db->table('gateway_response_jobs')->where('id', (string) $source['continuation_source_response_id'])->find();
+            $source = $db->table('gateway_response_jobs_read')->where('id', (string) $source['continuation_source_response_id'])->find();
         }
         $taskId = 'task_' . substr((string) $spec['task_key'], 0, 24);
         $surface = is_array($source) ? $db->table('gateway_browser_surfaces')->where('id', $source['surface_id'])->find() : null;
@@ -115,7 +115,7 @@ final class SteeringContext
             // checks, capability rotation and old-page isolation below this preparation step.
             return $spec;
         }
-        $anchor = $db->table('gateway_response_jobs')->where('surface_id', $surface['id'])
+        $anchor = $db->table('gateway_response_jobs_read')->where('surface_id', $surface['id'])
             ->where('epoch_id', $epoch['id'])->where('submitted_document_nonce', $surface['document_nonce'])
             ->where('submit_intent_at', '<>', null)->order([['rowid', 'DESC']])->limit(1)->find();
         if (!is_array($anchor) || empty($anchor['accepted_at']) || $anchor['operation_kind'] !== 'response'
@@ -260,12 +260,12 @@ final class SteeringContext
         $proof = $budget['steering_delta'];
         if ((!empty($proof['regular_conversation_id']) && TaskWebChat::retained($job, $surface))
             || TaskWebChat::retainedTemporaryModelSwitch($job, $surface)) {
-            $source = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $proof['source_response_id'])->find('task_id,context_json');
+            $source = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $proof['source_response_id'])->find('task_id,context_json');
             return is_array($source) && $source['task_id'] === $job['task_id']
                 && hash_equals($proof['previous_context_sha256'], hash('sha256', (string) $source['context_json']));
         }
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $proof['source_response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $proof['source_response_id'])->find();
         $task = $db->table('gateway_tasks')->where('id', $job['task_id'])->find();
         return is_array($source) && is_array($task) && $source['operation_kind'] === 'response'
             && $source['task_id'] === $job['task_id'] && $source['epoch_id'] === $job['epoch_id']

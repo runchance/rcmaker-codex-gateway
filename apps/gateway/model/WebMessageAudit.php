@@ -10,7 +10,8 @@ final class WebMessageAudit
     public static function recordOutgoing(string $responseId, string $kind, string $text, int $stageNo = 0): void
     {
         Schema::transaction(static function () use ($responseId, $kind, $text, $stageNo): void {
-            $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)
+                ->find('id,task_id,durable_turn_id,physical_selection_json');
             if (!is_array($job)) throw new GatewayError('response_not_found', '网页消息所属任务不存在。', 404);
             self::recordOutgoingUnlocked($job, $kind, $text, $stageNo);
         });
@@ -24,7 +25,8 @@ final class WebMessageAudit
     public static function recordIncoming(string $responseId, string $kind, string $text, int $stageNo = 0): void
     {
         Schema::transaction(static function () use ($responseId, $kind, $text, $stageNo): void {
-            $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+            $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)
+                ->find('id,task_id,durable_turn_id');
             if (!is_array($job)) throw new GatewayError('response_not_found', '网页回复所属任务不存在。', 404);
             self::recordUnlocked($job, 'inbound', $kind, $stageNo, 'observed', $text);
         });

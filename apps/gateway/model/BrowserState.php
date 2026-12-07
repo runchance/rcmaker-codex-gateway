@@ -526,7 +526,7 @@ final class BrowserState
         $id = (int) $command['id'];
         if (($command['action'] ?? '') !== 'chatgpt_text') return;
         $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('command_id', $id)
-            ->where('status', 'IN', ['queued', 'running'])->find();
+            ->where('status', 'IN', ['queued', 'running'])->find('id,status');
         if ($job === false) throw new GatewayError('storage_unavailable', '被拒绝的浏览器命令无法同步任务状态。', 503);
         if (is_array($job)) ResponseJob::fail((string) $job['id'], $code, $message, $job['status'] === 'running');
     }
@@ -602,7 +602,8 @@ final class BrowserState
         if (!is_array($command) || (string) $command['action'] !== 'chatgpt_text') return false;
         $payload = json_decode((string) $command['payload_json'], true);
         if (!is_array($payload) || (string) ($payload['response_id'] ?? '') !== $responseId) return false;
-        $response = $db->table('gateway_response_jobs')->where('id', $responseId)->where('command_id', $id)->find();
+        $response = $db->table('gateway_response_jobs')->where('id', $responseId)->where('command_id', $id)
+            ->find('status,round_kind,durable_turn_id');
         if (!is_array($response) || (string) $response['status'] !== 'completed'
             || (string) $response['round_kind'] !== 'tool_call') return false;
         $turnId = (string) ($response['durable_turn_id'] ?? '');

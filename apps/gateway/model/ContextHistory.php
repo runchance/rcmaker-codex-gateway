@@ -655,7 +655,7 @@ final class ContextHistory
             if (is_array($deltaSource)) $spec = ResponsesProtocol::inheritReasoningConfiguration($spec, $deltaSource);
         }
         if ($previous !== '') {
-            $parent = $db->table('gateway_response_jobs')->where('id', $previous)->find();
+            $parent = $db->table('gateway_response_jobs_read')->where('id', $previous)->find();
             if (is_array($parent) && $parent['task_id'] === $taskId
                 && ((array) ($spec['tool_outputs'] ?? []) !== [] || !empty($spec['input_is_delta'])
                     || (count($context['messages']) === 1 && ($context['messages'][0]['role'] ?? '') === 'user'))) {
@@ -735,7 +735,7 @@ final class ContextHistory
                 $pending = $call; $results[] = $output;
             }
             if ($pending !== null) {
-                $prior = $db->table('gateway_response_jobs')->where('id', $pending['response_id'])->find();
+                $prior = $db->table('gateway_response_jobs_read')->where('id', $pending['response_id'])->find();
                 if (!is_array($prior)) throw new GatewayError('tool_output_without_call', '工具调用的宿主回合缺失。', 409);
                 $spec['previous_response_id'] = $previous = (string) $prior['id'];
                 $spec['turn_id'] = $prior['turn_id'];
@@ -748,7 +748,7 @@ final class ContextHistory
             }
         }
         if (($spec['tool_outputs'] ?? []) !== []) {
-            $prior = $db->table('gateway_response_jobs')->where('id', $previous)->find();
+            $prior = $db->table('gateway_response_jobs_read')->where('id', $previous)->find();
             if (is_array($prior) && $prior['task_id'] === $taskId && $prior['round_kind'] === 'tool_call') {
                 // Codex retains its original metadata turn_id after auto-compaction;
                 // the exact locally issued call belongs to the new ledger turn.
@@ -857,7 +857,7 @@ final class ContextHistory
             }
             return $spec;
         }
-        $last = $db->table('gateway_response_jobs')->where('task_id', $taskId)->where('status', 'completed')
+        $last = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)->where('status', 'completed')
             ->where('round_kind', 'text')->order([['rowid', 'DESC']])->limit(1)->find();
         $task = $db->table('gateway_tasks')->where('id', $taskId)->find();
         if (is_array($task) && in_array($task['status'], ['cancelled', 'needs_attention'], true)) {
@@ -867,7 +867,7 @@ final class ContextHistory
             if (is_array($terminalLast) && !empty($terminalLast['context_json'])) $last = $terminalLast;
         }
         if ($previous !== '') {
-            $prior = $db->table('gateway_response_jobs')->where('id', $previous)->find();
+            $prior = $db->table('gateway_response_jobs_read')->where('id', $previous)->find();
             if (is_array($prior) && (string) ($prior['task_id'] ?? '') === $taskId) $last = $prior;
         }
         if (!is_array($last) || empty($last['context_json']) || ($spec['operation_kind'] ?? 'response') !== 'response') return $spec;
@@ -915,7 +915,7 @@ final class ContextHistory
         // original page. The page ledger, not that derived job field, owns the physical lease.
         if ($sameLease && $sameSystem && $samePrefix && $usable) {
             $spec['browser_lease_key'] = (string) $surface['lease_key'];
-            $root = $db->table('gateway_response_jobs')->where('durable_turn_id', $last['durable_turn_id'])
+            $root = $db->table('gateway_response_jobs_read')->where('durable_turn_id', $last['durable_turn_id'])
                 ->order([['round_no', 'ASC']])->limit(1)->find();
             if (is_array($root) && preg_match('/<codex_context_json>\s*(.*)\s*<\/codex_context_json>/s', $root['prompt'], $match)) {
                 $physical = json_decode($match[1], true);
@@ -1293,7 +1293,7 @@ final class ContextHistory
         if (count($attached) !== 1) return null;
         $ids = (array)(json_decode($attached[0]['data_json'], true, 128, JSON_THROW_ON_ERROR)['event_ids'] ?? []);
         if ($ids === [] || count($ids) > 128 || count(array_unique($ids)) !== count($ids)) return null;
-        $previous = $db->table('gateway_response_jobs')->where('id', $source['previous_response_id'])->find();
+        $previous = $db->table('gateway_response_jobs_read')->where('id', $source['previous_response_id'])->find();
         if (!is_array($previous) || $previous['task_id'] !== $source['task_id']
             || $previous['durable_turn_id'] !== $source['durable_turn_id'] || $previous['epoch_id'] !== $source['epoch_id']
             || $previous['surface_id'] !== $source['surface_id'] || $previous['mcp_binding_id'] !== $source['mcp_binding_id']
@@ -1423,7 +1423,7 @@ final class ContextHistory
         $sourceId = (string) ($turn['response_id'] ?? '');
         $previous = (string) ($spec['previous_response_id'] ?? '');
         if ($sourceId === '' || ($previous !== '' && $previous !== $sourceId)) return null;
-        $source = $db->table('gateway_response_jobs')->where('id', $sourceId)->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $sourceId)->find();
         if (is_array($source) && (!empty($spec['input_is_delta']) || ($previous !== '' && count($records) === 1))) {
             if (is_array($link)) $spec['task_key'] = (string) $link['current_task_key'];
             $spec = ResponsesProtocol::inheritReasoningConfiguration($spec, $source);
@@ -1607,7 +1607,7 @@ final class ContextHistory
         $sourceId = (string) ($turn['response_id'] ?? '');
         $previous = (string) ($spec['previous_response_id'] ?? '');
         if ($sourceId === '' || ($previous !== '' && $previous !== $sourceId)) return $spec;
-        $source = $db->table('gateway_response_jobs')->where('id', $sourceId)->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $sourceId)->find();
         if (!is_array($source) || !in_array((string) ($source['status'] ?? ''), ['queued', 'running'], true)
             || (string) ($source['round_kind'] ?? '') !== 'text'
             || (string) ($source['task_id'] ?? '') !== $taskId
@@ -1769,7 +1769,7 @@ final class ContextHistory
             return ($budget['steering_delta']['connector_name'] ?? '') === $connectorName;
         }
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $job['continuation_source_response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $job['continuation_source_response_id'])->find();
         if (empty($source['mcp_binding_id'])) return false;
         $binding = $db->table('gateway_mcp_bindings')->where('id', $source['mcp_binding_id'])->find();
         // A completed prose-only turn proves the page, but not that ChatGPT ever
@@ -1794,7 +1794,7 @@ final class ContextHistory
         if (TaskWebChat::temporaryModelSwitch($job) !== null) return TaskWebChat::retainedTemporaryModelSwitch($job, $surface);
         if (ContextCompaction::retainedResumePage($job, $surface)) return true;
         if (empty($job['continuation_source_response_id'])) return false;
-        $source = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')
+        $source = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')
             ->where('id', $job['continuation_source_response_id'])->find();
         return is_array($source) && $source['status'] === 'completed' && $source['round_kind'] === 'text'
             && $source['task_id'] === $job['task_id'] && $source['surface_id'] === $surface['id']

@@ -27,18 +27,6 @@ final class TaskMaintenance
     private const UNEXPIRED_BINDINGS = "SELECT 1 FROM gateway_mcp_bindings b
         WHERE b.task_id=t.id AND b.status IN ('awaiting_start','running') AND b.expires_at>strftime('%s','now')";
 
-    /** An exactly identified terminal setup without any send, host execution or tool receipt. */
-    private const UNSENT_FAILED_BINDING = "SELECT 1 FROM gateway_task_turns u JOIN gateway_response_jobs j ON j.id=u.response_id
-        WHERE u.id=b.turn_id AND u.task_id=b.task_id AND j.task_id=b.task_id AND j.durable_turn_id=u.id
-            AND j.id=b.current_response_id AND j.mcp_binding_id=b.id
-            AND u.status='failed' AND j.status='failed' AND b.status='awaiting_start'
-            AND b.sent_at IS NULL AND b.started_at IS NULL AND b.activity_revision=0
-            AND u.submit_intent_at IS NULL AND u.submitted_at IS NULL AND u.committed_at IS NULL
-            AND j.submit_intent_at IS NULL AND j.accepted_at IS NULL AND j.output_started=0
-            AND j.transport_stage_sent=0 AND j.transport_stage_acked=0
-            AND NOT EXISTS(SELECT 1 FROM gateway_tool_invocations i WHERE i.turn_id=u.id)
-            AND NOT EXISTS(SELECT 1 FROM gateway_mcp_activities a WHERE a.binding_id=b.id)";
-
     /** Task deletion and file cleanup keep the existing capability-retention predicate. */
     private const WORKING = self::ACTIVE_OPERATIONS . ' OR EXISTS(' . self::UNEXPIRED_BINDINGS . ')';
 
@@ -69,38 +57,16 @@ final class TaskMaintenance
      * Keep optional legacy attachment scans out of periods with live task or tool work.
      * Includes legacy responses without a durable task, then the task retention activity
      * definition for in-flight native work and approvals between response rounds.
-     * @param bool $forWalReclamation Ignore proven unsent failed bindings only when releasing checkpointed WAL space.
      * @return bool Whether any task currently requires the storage worker to prioritize it.
      */
-    public static function hasActiveWork(bool $forWalReclamation = false): bool
+    public static function hasActiveWork(): bool
     {
         $response = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')
             ->where('status', 'IN', ['queued','running'])->find('id');
         if ($response === false) throw new GatewayError('storage_unavailable', 'Response activity could not be read.', 503);
         if (is_array($response)) return true;
-        $working = $forWalReclamation
-            ? self::ACTIVE_OPERATIONS . ' OR EXISTS(' . self::UNEXPIRED_BINDINGS . ' AND NOT EXISTS(' . self::UNSENT_FAILED_BINDING . '))'
-            : self::WORKING;
-        return DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE (' . $working . ') LIMIT 1')
+        return DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE (' . self::WORKING . ') LIMIT 1')
             ->fetchAll(\PDO::FETCH_COLUMN) !== [];
-    }
-
-    /**
-     * Attempt physical WAL reclamation only between task, browser and network operations.
-     * @param int $dataVersion Maintenance connection's version from before the automatic checkpoint.
-     * @param array|null $checkpoint Progress evidence permitting a bounded final write-back.
-     */
-    public static function reclaimCheckpointedWal(int $dataVersion, ?array $checkpoint = null): void
-    {
-        $activityVersion = $checkpoint === null ? $dataVersion : Schema::dataVersion();
-        // Native capacity can stay reserved between rounds. Check live operations instead.
-        $pending = DB('medoo', 'sqlite')->query("SELECT
-            EXISTS(SELECT 1 FROM gateway_browser_commands WHERE status IN ('queued','running'))
-            OR EXISTS(SELECT 1 FROM gateway_browser_surfaces WHERE status IN ('attaching','busy'))
-            OR EXISTS(SELECT 1 FROM gateway_network_tests WHERE status IN ('queued','running'))")->fetchAll(\PDO::FETCH_COLUMN);
-        if ((int) $pending[0] !== 0 || self::hasActiveWork(forWalReclamation: true)) return;
-        // A new admission either has the shared lock or invalidates this activity observation.
-        self::tryReclamation(static fn(): bool => Schema::truncateCheckpointedWal($activityVersion, $checkpoint));
     }
 
     /**
@@ -503,7 +469,8 @@ final class TaskMaintenance
             // The idle timer also reaches this path when there is no file to clean.
             // Never scan historical work under the exclusive admission lock just to
             // discover an empty queue: a waiting Web request would block its API loop.
-            if (DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE (' . self::WORKING . ') LIMIT 1')->fetchColumn() !== false) return false;
+            if (DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE (' . self::WORKING . ') LIMIT 1')
+                ->fetchAll(\PDO::FETCH_COLUMN) !== []) return false;
             $sql = DB('medoo', 'sqlite');
             $id = (string) $file['resource_id'];
             $protected = false;
@@ -529,7 +496,7 @@ final class TaskMaintenance
                 if (!$protected) {
                     $needle = '%' . $id . '%';
                     foreach ([
-                        'SELECT 1 FROM gateway_response_jobs WHERE prompt LIKE :n1 OR context_json LIKE :n2 OR transport_context_json LIKE :n3 LIMIT 1',
+                        'SELECT 1 FROM gateway_response_jobs_read WHERE prompt LIKE :n1 OR context_json LIKE :n2 OR transport_context_json LIKE :n3 LIMIT 1',
                         'SELECT 1 FROM gateway_context_checkpoints WHERE summary LIKE :n1 OR response_json LIKE :n2 LIMIT 1',
                         'SELECT 1 FROM gateway_rolling_checkpoints WHERE summary LIKE :n1 LIMIT 1',
                     ] as $query) {

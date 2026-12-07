@@ -118,7 +118,7 @@ final class TaskPageRetirement
             'transport_stage_sent' => ' AND transport_stage_sent > 0',
             null => '',
         };
-        $statement = DB('medoo', 'sqlite')->query('SELECT ' . self::SOURCE_FIELDS . ' FROM gateway_response_jobs
+        $statement = DB('medoo', 'sqlite')->query('SELECT ' . self::SOURCE_FIELDS . ' FROM gateway_response_jobs_read
             WHERE rowid = (SELECT MAX(rowid) FROM gateway_response_jobs INDEXED BY gateway_response_jobs_surface
                 WHERE surface_id = :surface AND task_id = :task' . $predicate . ')', [':surface'=>$surfaceId, ':task'=>$taskId]);
         if (!$statement) throw new GatewayError('storage_unavailable', 'Retired page submission could not be read.', 503);

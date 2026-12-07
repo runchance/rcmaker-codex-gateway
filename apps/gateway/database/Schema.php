@@ -4,6 +4,7 @@ namespace app\gateway\database;
 
 use RC\Config;
 use app\gateway\model\GatewayError;
+use app\gateway\model\ResponsePayload;
 
 /** Owns SQLite schema, writer transactions and maintenance checkpoints through the framework connection. */
 final class Schema
@@ -13,9 +14,8 @@ final class Schema
     private static bool $ready = false;
     private const WRITER_WAIT_MILLISECONDS = 5000;
     private const WRITER_LOCK_ATTEMPTS = 3;
-    private const RECYCLED_WAL_BYTES = 16777216;
-    /** A final idle checkpoint can catch up a few status commits without holding admission for large I/O. */
-    private const WAL_IDLE_TAIL_BYTES = 256 * 1024;
+    /** Cap the remaining write-back before attempting a checkpoint that needs SQLite's writer lock. */
+    private const WAL_RECLAIM_TAIL_BYTES = 256 * 1024;
     private const WAL_HEADER_BYTES = 32;
     private const WAL_FRAME_HEADER_BYTES = 24;
     private const RECLAIM_PAGES_PER_TICK = 1024;
@@ -569,6 +569,27 @@ final class Schema
                 'ALTER TABLE gateway_browser_state ADD COLUMN composer_suggestion_target_id TEXT',
                 "CREATE INDEX gateway_browser_composer_suggestions ON gateway_browser_commands(action,id) WHERE action='composer_suggestion'",
             ],
+            72 => [
+                'ALTER TABLE gateway_response_jobs ADD COLUMN payload_storage_mask INTEGER NOT NULL DEFAULT 0',
+                'CREATE TABLE gateway_response_payload_chunks (
+                    task_id TEXT NOT NULL REFERENCES gateway_tasks(id) ON DELETE CASCADE,
+                    digest TEXT NOT NULL, body BLOB NOT NULL,
+                    PRIMARY KEY(task_id,digest)
+                ) WITHOUT ROWID',
+                'CREATE TABLE gateway_response_payload_refs (
+                    response_id TEXT NOT NULL REFERENCES gateway_response_jobs(id) ON DELETE CASCADE,
+                    field INTEGER NOT NULL CHECK(field IN (1,2,4,8)), position INTEGER NOT NULL,
+                    task_id TEXT NOT NULL, digest TEXT NOT NULL,
+                    PRIMARY KEY(response_id,field,position),
+                    FOREIGN KEY(task_id,digest) REFERENCES gateway_response_payload_chunks(task_id,digest)
+                ) WITHOUT ROWID',
+                'CREATE INDEX gateway_response_payload_chunk_owners ON gateway_response_payload_refs(task_id,digest)',
+                'CREATE TRIGGER gateway_response_payload_release AFTER DELETE ON gateway_response_payload_refs
+                    BEGIN
+                        DELETE FROM gateway_response_payload_chunks WHERE task_id=OLD.task_id AND digest=OLD.digest
+                        AND NOT EXISTS (SELECT 1 FROM gateway_response_payload_refs WHERE task_id=OLD.task_id AND digest=OLD.digest);
+                    END',
+            ],
         ];
     }
 
@@ -622,9 +643,6 @@ final class Schema
                 throw new \RuntimeException('WAL unavailable');
             }
             $db->query('PRAGMA synchronous=FULL');
-            // Connection setup in config/db.php leaves checkpoint I/O to GatewayMaintenance.
-            // This only trims already-recycled allocation, never uncheckpointed records.
-            $db->query('PRAGMA journal_size_limit=' . self::RECYCLED_WAL_BYTES)->fetchAll();
             $migrations = self::migrations();
             // Every MCP tool call has a fresh PHP child. An already-current schema needs
             // checksum/state validation, not another writer transaction or CREATE TABLE.
@@ -633,6 +651,7 @@ final class Schema
             $currentVersion = $hasSchema ? self::validatedVersion($db, $migrations) : 0;
             if ($hasSchema && $currentVersion === count($migrations)) {
                 self::validateInitializedState($db);
+                ResponsePayload::installReadView();
                 self::$ready = true;
                 return;
             }
@@ -690,6 +709,7 @@ final class Schema
                 }
                 self::validateInitializedState($db);
             });
+            ResponsePayload::installReadView();
             self::$ready = true;
             $notify('completed');
         } catch (GatewayError $error) {
@@ -750,7 +770,7 @@ final class Schema
      * PASSIVE never waits for active readers/writers or forces their snapshots to end.
      * A busy or partial result is normal and is retried by the next maintenance tick.
      * Disk I/O can still take time, so never call this from an API/browser transaction.
-     * @param bool $observeWrites Capture the data version and WAL generation before attempting idle reclamation.
+     * @param bool $observeWrites Capture the data version and WAL generation before attempting physical reclamation.
      * @return array{busy:int,frames:int,checkpointed:int,data_version:?int,wal_header:?string} Checkpoint progress and optional write fence.
      * @throws \Throwable On initialization or storage failure; committed WAL remains authoritative.
      */
@@ -775,27 +795,30 @@ final class Schema
     }
 
     /**
-     * Reclaim a WAL under the maintenance admission guard and its zero busy timeout.
-     * @param int $activityVersion Connection-local fence from before checking for active work.
-     * @param array|null $checkpoint PASSIVE counters and header for an optional, bounded final write-back.
-     * @return bool Whether SQLite acquired its locks and truncated the WAL.
+     * Attempt a bounded physical WAL reset in the dedicated maintenance process.
+     * The storage proof and SQLite's native locks govern this operation independently of task state.
+     * @param array $checkpoint A preceding PASSIVE checkpoint on this connection.
+     * @return bool|null True on truncation, false when SQLite defers, and null when the proof is stale.
+     * @throws \Throwable On storage failure, with normal connection timeouts restored.
      */
-    public static function truncateCheckpointedWal(int $activityVersion, ?array $checkpoint = null): bool
+    public static function tryReclaimWal(array $checkpoint): ?bool
     {
-        if (self::dataVersion() !== $activityVersion) return false;
-        if ($checkpoint !== null) {
-            $noLaterCommit = $checkpoint['data_version'] === $activityVersion;
-            if ((!$noLaterCommit || $checkpoint['checkpointed'] !== $checkpoint['frames'])
-                && (!self::hasBoundedWalTail($checkpoint, $noLaterCommit) || self::dataVersion() !== $activityVersion)) return false;
+        $version = self::dataVersion();
+        if (!self::hasBoundedWalTail($checkpoint)) return null;
+        $db = DB('medoo', 'sqlite');
+        $wait = (int) $db->query('PRAGMA busy_timeout')->fetchAll(\PDO::FETCH_COLUMN)[0];
+        $db->query('PRAGMA busy_timeout=0')->closeCursor();
+        try {
+            if (self::dataVersion() !== $version) return null;
+            $rows = $db->query('PRAGMA wal_checkpoint(TRUNCATE)')->fetchAll(\PDO::FETCH_NUM);
+            return isset($rows[0]) && array_map('intval', $rows[0]) === [0, 0, 0];
+        } finally {
+            $db->query('PRAGMA busy_timeout=' . $wait)->closeCursor();
         }
-        // SQLite acquires the writer and WAL reader locks itself. A competing connection simply
-        // defers the reset to another tick. Only the SQLite engine may truncate the file.
-        $rows = DB('medoo', 'sqlite')->query('PRAGMA wal_checkpoint(TRUNCATE)')->fetchAll(\PDO::FETCH_NUM);
-        return isset($rows[0]) && array_map('intval', $rows[0]) === [0, 0, 0];
     }
 
     /** Bound the remaining checkpoint I/O using the size of the same physical WAL generation. */
-    private static function hasBoundedWalTail(array $checkpoint, bool $noLaterCommit): bool
+    private static function hasBoundedWalTail(array $checkpoint): bool
     {
         $previous = $checkpoint['wal_header'] ?? null;
         if ($previous === null || $checkpoint['busy'] !== 0 || $checkpoint['checkpointed'] < 0
@@ -803,11 +826,10 @@ final class Schema
         $file = self::walFileHeader();
         if ($file === null || $file['header'] !== $previous) return false;
         $frameBytes = $file['page_size'] + self::WAL_FRAME_HEADER_BYTES;
-        // SQLite's frame count excludes recycled file capacity. Use the physical length as a
-        // conservative upper bound only when another commit may have added frames since PASSIVE.
-        $frameArea = $noLaterCommit ? $checkpoint['frames'] * $frameBytes : $file['bytes'] - self::WAL_HEADER_BYTES;
-        $tail = $frameArea - $checkpoint['checkpointed'] * $frameBytes;
-        return $tail >= 0 && $tail <= self::WAL_IDLE_TAIL_BYTES;
+        // Include bytes already appended by a writer that has yet to commit. SQLite will
+        // arbitrate the actual writer/read locks and verify the safe checkpoint boundary.
+        $tail = $file['bytes'] - self::WAL_HEADER_BYTES - $checkpoint['checkpointed'] * $frameBytes;
+        return $tail >= 0 && $tail <= self::WAL_RECLAIM_TAIL_BYTES;
     }
 
     /** Read SQLite's fixed WAL file header and length from the same handle. */
@@ -873,6 +895,11 @@ final class Schema
         self::validateInitializedState($db);
         $before = $bytes();
         $onStart($before);
+        // Upgrade the stopped store before relocating old payloads. Normal startup only
+        // installs the new tables and leaves legacy rows readable in their original layout.
+        self::initialize();
+        $db->query('PRAGMA busy_timeout=0')->closeCursor();
+        ResponsePayload::convertOffline();
         $db->query('PRAGMA synchronous=FULL')->fetchAll();
         $db->query('PRAGMA auto_vacuum=INCREMENTAL')->fetchAll();
         $db->query('VACUUM')->closeCursor();

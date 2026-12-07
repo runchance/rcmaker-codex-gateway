@@ -77,7 +77,7 @@ final class ContextCompaction
             ->where('state', 'generating')->order([['rowid','DESC']])->limit(1)->find();
         $facts = ['diagnostic_version'=>1, 'task_id'=>$taskId, 'checkpoint_found'=>is_array($checkpoint)];
         if (!is_array($checkpoint)) return $facts;
-        $job = $db->table('gateway_response_jobs')->where('id', $checkpoint['response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $checkpoint['response_id'])->find();
         if (!is_array($job)) return $facts;
         $before = json_decode((string) $job['context_json'], true, 128, JSON_THROW_ON_ERROR);
         $after = json_decode((string) ($spec['full_context_json'] ?? $spec['context_json']), true, 128, JSON_THROW_ON_ERROR);
@@ -216,7 +216,7 @@ final class ContextCompaction
                     ':branch'=>$spec['branch_id'] ?? 'main', ':context'=>$context, ':canonical_context'=>$canonicalContext, ':recovered_context'=>$recoveredContext,
                     ':compaction_epoch'=>$spec['compaction_epoch'] ?? 'base'])->fetchAll(\PDO::FETCH_ASSOC);
             foreach ($rows as $candidate) {
-                $job = $db->table('gateway_response_jobs')->where('id', $candidate['id'])->find();
+                $job = $db->table('gateway_response_jobs_read')->where('id', $candidate['id'])->find();
                 if (!is_array($job) || !in_array($job['context_json'], [$context, $canonicalContext, $recoveredContext], true)
                     || $job['compaction_epoch'] !== ($spec['compaction_epoch'] ?? 'base')) continue;
                 $checkpoint = $db->table('gateway_context_checkpoints')->where('id', $job['compact_id'])->find();
@@ -227,7 +227,7 @@ final class ContextCompaction
                     if ($original === null) continue;
                     $hash = hash('sha256', $job['request_hash'] . '|readonly_source_recovery|' . $job['id']);
                     $identity = hash('sha256', $original['task_key'] . '|compact_' . substr($hash, 0, 32) . '|' . $hash);
-                    $recovery = $db->table('gateway_response_jobs')->where('request_identity', $identity)->find();
+                    $recovery = $db->table('gateway_response_jobs_read')->where('request_identity', $identity)->find();
                     // Return the immutable source; its normal retry wrapper observes the
                     // existing recovery. An abandoned slot alone never authorizes a send.
                     if (is_array($recovery) && $recovery['request_hash'] === $hash
@@ -349,7 +349,7 @@ final class ContextCompaction
         $currentTurnId = (string) $spec['turn_id'];
         foreach ($chain as $step) {
             $target = (string) $step['id'] === (string) $checkpoint['id'];
-            $producer = $db->table('gateway_response_jobs')->where('id', (string) $step['response_id'])->find();
+            $producer = $db->table('gateway_response_jobs_read')->where('id', (string) $step['response_id'])->find();
             if (!is_array($producer) || (string) $producer['operation_kind'] !== 'compact_v2'
                 || (string) $producer['status'] !== 'completed' || (string) $producer['task_id'] !== $taskId
                 || (string) $producer['compact_id'] !== (string) $step['id']
@@ -483,7 +483,7 @@ final class ContextCompaction
         if ($chat['mode'] !== 'regular' || empty($chat['conversation_id']) || empty($chat['account_key'])) return null;
 
         $db = SDB(null, 'medoo', 'sqlite');
-        $old = $db->table('gateway_response_jobs')->where('id', $latest['id'])->find();
+        $old = $db->table('gateway_response_jobs_read')->where('id', $latest['id'])->find();
         if (!is_array($old) || $old['task_id'] !== $taskId || empty($old['compact_id'])
             || !empty($old['previous_response_id']) || !empty($old['mcp_binding_id'])
             || $old['terminal_type'] !== 'response.failed' || empty($old['finished_at'])
@@ -620,7 +620,7 @@ final class ContextCompaction
             || (isset($job['epoch_id']) && $job['epoch_id'] !== $surface['epoch_id'])
             || (int) $surface['fencing_version'] <= (int) ($proof['fencing_version'] ?? 0)) return false;
         $db = SDB(null, 'medoo', 'sqlite');
-        $source = $db->table('gateway_response_jobs')->where('id', $proof['source_response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', $proof['source_response_id'])->find();
         $old = $db->table('gateway_browser_surfaces')->where('id', $proof['source_surface_id'])->find();
         $checkpoint = $db->table('gateway_context_checkpoints')->where('id', $proof['checkpoint_id'])->find();
         return is_array($source) && $source['status'] === 'completed' && $source['operation_kind'] === 'compact_v2'
@@ -693,7 +693,7 @@ final class ContextCompaction
         $sourceKey = $idempotencyKey === null ? null
             : hash('sha256', 'compact-readonly-source|' . $idempotencyKey . '|' . $job['id']);
         $sourceIdentity = hash('sha256', $sourceSpec['task_key'] . '|' . $sourceSpec['turn_id'] . '|' . $sourceHash);
-        $recovered = $db->table('gateway_response_jobs')->where('request_identity', $sourceIdentity)->find();
+        $recovered = $db->table('gateway_response_jobs_read')->where('request_identity', $sourceIdentity)->find();
         if (is_array($recovered) && hash_equals((string) $recovered['request_hash'], $sourceHash)) {
             return ResponseJob::get((string) $recovered['id']);
         }
@@ -709,7 +709,7 @@ final class ContextCompaction
         $readonlyKey = $idempotencyKey === null ? null
             : hash('sha256', 'compact-known-readonly|' . $idempotencyKey . '|' . $job['id']);
         $readonlyIdentity = hash('sha256', $readonlySpec['task_key'] . '|' . $readonlySpec['turn_id'] . '|' . $readonlyHash);
-        $recovered = $db->table('gateway_response_jobs')->where('request_identity', $readonlyIdentity)->find();
+        $recovered = $db->table('gateway_response_jobs_read')->where('request_identity', $readonlyIdentity)->find();
         if (is_array($recovered) && hash_equals((string) $recovered['request_hash'], $readonlyHash)) {
             return ResponseJob::get((string) $recovered['id']);
         }
@@ -718,7 +718,7 @@ final class ContextCompaction
         $taskId = is_array($link) ? (string) $link['current_task_id'] : $baseTaskId;
         $routedSpec = $spec;
         if (is_array($link)) $routedSpec['browser_owner_key'] = (string) $link['current_owner_key'];
-        $persistedFailure = $db->table('gateway_response_jobs')->where('id', (string)$job['id'])->find();
+        $persistedFailure = $db->table('gateway_response_jobs_read')->where('id', (string)$job['id'])->find();
         if (is_array($persistedFailure) && empty($persistedFailure['previous_response_id'])
             && !empty($persistedFailure['continuation_source_response_id'])) {
             $savedRetry = Schema::transaction(static function () use ($db, $baseTaskId, $spec, $persistedFailure): string|bool {
@@ -749,7 +749,7 @@ final class ContextCompaction
                 $task = $db->table('gateway_tasks')->where('id', $taskId)->find();
                 $latest = $db->table('gateway_context_checkpoints')->where('task_id', $taskId)
                     ->where('state', 'IN', ['generating', 'committed'])->order([['rowid', 'DESC']])->limit(1)->find();
-                $candidate = is_array($latest) ? $db->table('gateway_response_jobs')->where('id', $latest['response_id'])->find() : null;
+                $candidate = is_array($latest) ? $db->table('gateway_response_jobs_read')->where('id', $latest['response_id'])->find() : null;
                 $requested = json_decode((string)($routedSpec['full_context_json'] ?? $routedSpec['context_json']), true);
                 $candidateContext = is_array($candidate) ? json_decode($candidate['context_json'], true) : null;
                 if (is_array($requested) && is_array($candidateContext)
@@ -790,7 +790,7 @@ final class ContextCompaction
             $latest = $db->table('gateway_context_checkpoints')->where('task_id', $taskId)
                 ->where('state', 'IN', ['generating', 'committed'])->order([['rowid', 'DESC']])->limit(1)->find();
             $candidate = is_array($latest)
-                ? $db->table('gateway_response_jobs')->where('id', (string) $latest['response_id'])->find() : null;
+                ? $db->table('gateway_response_jobs_read')->where('id', (string) $latest['response_id'])->find() : null;
             if (is_array($candidate) && (int) $candidate['repair_count'] === 1
                 && self::matchesCheckpointRequestUnlocked($latest, $candidate, $routedSpec, $task)) {
                 return ResponseJob::get((string) $candidate['id']);
@@ -810,7 +810,7 @@ final class ContextCompaction
         $retryKey = $idempotencyKey === null ? null
             : hash('sha256', 'compact-known-unsent|' . $idempotencyKey . '|' . $job['id']);
         if ($checkpoint['response_id'] !== $job['id']) {
-            $retry = $db->table('gateway_response_jobs')->where('id', (string) $checkpoint['response_id'])->find();
+            $retry = $db->table('gateway_response_jobs_read')->where('id', (string) $checkpoint['response_id'])->find();
             if (is_array($retry) && $retry['task_id'] === $taskId
                 && $retry['compact_id'] === $checkpoint['id'] && (int) $retry['repair_count'] === 1
                 && hash_equals((string) $retry['request_hash'], $retryHash)) {
@@ -844,7 +844,7 @@ final class ContextCompaction
         $checkpoint = $db->table('gateway_context_checkpoints')->where('task_id', $taskId)
             ->where('state', 'IN', ['generating','committed'])->order([['rowid','DESC']])->limit(1)->find();
         if (!is_array($checkpoint)) return null;
-        $candidate = $db->table('gateway_response_jobs')->where('id', $checkpoint['response_id'])->find();
+        $candidate = $db->table('gateway_response_jobs_read')->where('id', $checkpoint['response_id'])->find();
         if (!is_array($candidate) || $candidate['status'] === 'failed'
             || $candidate['continuation_source_response_id'] !== $sourceId
             || $candidate['request_hash'] !== $checkpoint['request_hash']
@@ -873,7 +873,7 @@ final class ContextCompaction
             || ($spec['integration_id'] ?? null) !== $job['integration_id']
             || (string) ($spec['full_context_json'] ?? $spec['context_json']) !== (string) $job['context_json']) return null;
         $db = SDB(null, 'medoo', 'sqlite');
-        $persisted = $db->table('gateway_response_jobs')->where('id', $job['id'])->find();
+        $persisted = $db->table('gateway_response_jobs_read')->where('id', $job['id'])->find();
         if (!is_array($persisted) || $persisted['status'] !== 'failed'
             || $persisted['context_json'] !== $job['context_json']) return null;
         $job = $persisted;
@@ -1023,14 +1023,14 @@ final class ContextCompaction
     {
         return Schema::transaction(static function () use ($compactResponseId, $sourceAnswer): array {
             $db = SDB(null, 'medoo', 'sqlite');
-            $job = $db->table('gateway_response_jobs')->where('id', $compactResponseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $compactResponseId)->find();
             if (!is_array($job) || !in_array((string) ($job['operation_kind'] ?? ''), ['compact_v1', 'compact_v2'], true)
                 || !in_array((string) ($job['status'] ?? ''), ['queued', 'running'], true)
                 || empty($job['previous_response_id']) || empty($job['compact_id'])) {
                 throw new GatewayError('compaction_handoff_unavailable', '活动摘要回合不可用于交接。', 409);
             }
             $checkpoint = $db->table('gateway_context_checkpoints')->where('id', (string) $job['compact_id'])->find();
-            $source = $db->table('gateway_response_jobs')->where('id', (string) $job['previous_response_id'])->find();
+            $source = $db->table('gateway_response_jobs_read')->where('id', (string) $job['previous_response_id'])->find();
             $task = $db->table('gateway_tasks')->where('id', (string) $job['task_id'])->find();
             $turn = $db->table('gateway_task_turns')->where('id', (string) $job['durable_turn_id'])->find();
             $surface = $db->table('gateway_browser_surfaces')->where('id', (string) $job['surface_id'])->find();
@@ -1135,7 +1135,7 @@ final class ContextCompaction
                 throw new GatewayError('compaction_handoff_unavailable', '摘要交接已发送、过期或失去所有权。', 409);
             }
             $checkpoint = $db->table('gateway_context_checkpoints')->where('id', (string) $row['checkpoint_id'])->find();
-            $job = $db->table('gateway_response_jobs')->where('id', $compactResponseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $compactResponseId)->find();
             $turn = is_array($job) ? $db->table('gateway_task_turns')
                 ->where('id', (string) $job['durable_turn_id'])->find() : null;
             $task = $db->table('gateway_tasks')->where('id', (string) $row['task_id'])->find();
@@ -1211,7 +1211,7 @@ final class ContextCompaction
                 throw new GatewayError('compaction_handoff_invalid', '摘要交接凭据无效或已使用。', 403);
             }
             $checkpoint = $db->table('gateway_context_checkpoints')->where('id', (string) $row['checkpoint_id'])->find();
-            $job = $db->table('gateway_response_jobs')->where('id', (string) $row['compact_response_id'])->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', (string) $row['compact_response_id'])->find();
             $task = $db->table('gateway_tasks')->where('id', (string) $row['task_id'])->find();
             if (!is_array($checkpoint) || (string) $checkpoint['state'] !== 'generating'
                 || (string) $checkpoint['response_id'] !== (string) $row['compact_response_id']
@@ -1261,9 +1261,9 @@ final class ContextCompaction
             $handoff = $db->table('gateway_compaction_handoffs')
                 ->where('compact_response_id', $compactResponseId)->find();
             if (!is_array($handoff) || (string) $handoff['state'] !== 'accepted') return null;
-            $job = $db->table('gateway_response_jobs')->where('id', $compactResponseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $compactResponseId)->find();
             $checkpoint = $db->table('gateway_context_checkpoints')->where('id', (string) $handoff['checkpoint_id'])->find();
-            $source = $db->table('gateway_response_jobs')->where('id', (string) $handoff['source_response_id'])->find();
+            $source = $db->table('gateway_response_jobs_read')->where('id', (string) $handoff['source_response_id'])->find();
             $turn = is_array($job) ? $db->table('gateway_task_turns')->where('id', (string) $job['durable_turn_id'])->find() : null;
             $surface = is_array($job) ? $db->table('gateway_browser_surfaces')->where('id', (string) $job['surface_id'])->find() : null;
             $epoch = is_array($job) ? $db->table('gateway_task_epochs')->where('id', (string) $job['epoch_id'])->find() : null;
@@ -1346,8 +1346,8 @@ final class ContextCompaction
                 '摘要交接回执已提交、即将过期或失去所有权。', 409);
         }
         $checkpoint = $db->table('gateway_context_checkpoints')->where('id', (string) $row['checkpoint_id'])->find();
-        $job = $db->table('gateway_response_jobs')->where('id', $compactResponseId)->find();
-        $source = $db->table('gateway_response_jobs')->where('id', (string) $row['source_response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', $compactResponseId)->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', (string) $row['source_response_id'])->find();
         $task = $db->table('gateway_tasks')->where('id', (string) $row['task_id'])->find();
         if (!is_array($checkpoint) || (string) $checkpoint['state'] !== 'generating'
             || (string) $checkpoint['response_id'] !== $compactResponseId
@@ -1385,14 +1385,14 @@ final class ContextCompaction
             $incarnation, $fence, $documentNonce, $failureKey, $maxRetries): array {
             $db = SDB(null, 'medoo', 'sqlite');
             $idle = ['retry' => false, 'waiting' => false, 'exhausted' => false, 'attempt' => 0];
-            $job = $db->table('gateway_response_jobs')->where('id', $compactResponseId)->find();
+            $job = $db->table('gateway_response_jobs_read')->where('id', $compactResponseId)->find();
             if (!is_array($job) || $job['status'] !== 'running'
                 || !in_array($job['operation_kind'], ['compact_v1', 'compact_v2'], true)
                 || empty($job['compact_id']) || empty($job['previous_response_id'])) {
                 throw new GatewayError('compaction_handoff_unavailable', '网络重试不属于活动摘要源回合。', 409);
             }
             $checkpoint = $db->table('gateway_context_checkpoints')->where('id', $job['compact_id'])->find();
-            $source = $db->table('gateway_response_jobs')->where('id', $job['previous_response_id'])->find();
+            $source = $db->table('gateway_response_jobs_read')->where('id', $job['previous_response_id'])->find();
             $task = $db->table('gateway_tasks')->where('id', $job['task_id'])->find();
             $epoch = $db->table('gateway_task_epochs')->where('id', $job['epoch_id'])->find();
             $turn = $db->table('gateway_task_turns')->where('id', $job['durable_turn_id'])->find();
@@ -1571,8 +1571,8 @@ final class ContextCompaction
         $checkpoint = $checkpoints[0];
         if ($checkpoint['response_json'] !== null || $checkpoint['summary'] !== null
             || $checkpoint['committed_at'] !== null || empty($checkpoint['source_response_id'])) return false;
-        $job = $db->table('gateway_response_jobs')->where('id', (string) $checkpoint['response_id'])->find();
-        $source = $db->table('gateway_response_jobs')->where('id', (string) $checkpoint['source_response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', (string) $checkpoint['response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', (string) $checkpoint['source_response_id'])->find();
         $handoff = $db->table('gateway_compaction_handoffs')
             ->where('compact_response_id', (string) $checkpoint['response_id'])->find();
         $observedSource = $db->table('gateway_web_messages')
@@ -1811,8 +1811,8 @@ final class ContextCompaction
         $checkpoint = $checkpoints[0];
         if ($checkpoint['response_json'] !== null || $checkpoint['summary'] !== null
             || $checkpoint['committed_at'] !== null || empty($checkpoint['source_response_id'])) return null;
-        $job = $db->table('gateway_response_jobs')->where('id', (string) $checkpoint['response_id'])->find();
-        $source = $db->table('gateway_response_jobs')->where('id', (string) $checkpoint['source_response_id'])->find();
+        $job = $db->table('gateway_response_jobs_read')->where('id', (string) $checkpoint['response_id'])->find();
+        $source = $db->table('gateway_response_jobs_read')->where('id', (string) $checkpoint['source_response_id'])->find();
         if (!is_array($job) || !is_array($source) || !in_array($job['status'], $missingReplay ? ['queued', 'running'] : ['running', 'failed'], true)
             || !in_array($job['operation_kind'], ['compact_v1', 'compact_v2'], true)
             || $job['submit_intent_at'] !== null || $job['accepted_at'] !== null
@@ -2455,7 +2455,7 @@ final class ContextCompaction
         // Reuse the real response before a retired source is assigned a new import key.
         // Failed checkpoints still pass through the bounded no-send recovery below first.
         if (is_array($existing) && !hash_equals((string) $existing['request_hash'], $spec['request_hash'])) {
-            $candidate = $db->table('gateway_response_jobs')->where('id', $existing['response_id'])->find();
+            $candidate = $db->table('gateway_response_jobs_read')->where('id', $existing['response_id'])->find();
             if (is_array($candidate) && $candidate['status'] !== 'failed'
                 && self::matchesCheckpointRequestUnlocked($existing, $candidate, $spec, $task)) {
                 return (string) $candidate['id'];
@@ -2466,7 +2466,7 @@ final class ContextCompaction
             $committed = $db->table('gateway_context_checkpoints')->where('task_id', $taskId)
                 ->where('state', 'committed')->order([['rowid', 'DESC']])->limit(1)->find();
             if (is_array($committed)) {
-                $candidate = $db->table('gateway_response_jobs')->where('id', $committed['response_id'])->find();
+                $candidate = $db->table('gateway_response_jobs_read')->where('id', $committed['response_id'])->find();
                 if (self::matchesCheckpointRequestUnlocked($committed, $candidate, $spec, $task)) {
                     return (string) $candidate['id'];
                 }
@@ -2482,7 +2482,7 @@ final class ContextCompaction
                 ->where('source_epoch_id', $source)->find();
         }
         if (is_array($existing)) {
-            $old = $db->table('gateway_response_jobs')->where('id', $existing['response_id'])->find();
+            $old = $db->table('gateway_response_jobs_read')->where('id', $existing['response_id'])->find();
             $safeRetry = self::safeUnsentRetryUnlocked($existing, $old, $spec, $taskId);
             if ($safeRetry && !hash_equals((string) $existing['request_hash'], $spec['request_hash'])) {
                 $updated = $db->table('gateway_context_checkpoints')->where('id', $existing['id'])->where('response_id', $old['id'])
@@ -2507,7 +2507,7 @@ final class ContextCompaction
         if (!is_array($generating)) throw new GatewayError('storage_unavailable', '任务摘要状态暂不可读取。', 503);
         foreach ($generating as $checkpoint) {
             if (($checkpoint['id'] ?? '') === ($spec['compact_id'] ?? null)) continue;
-            $old = $db->table('gateway_response_jobs')->where('id', $checkpoint['response_id'])->find();
+            $old = $db->table('gateway_response_jobs_read')->where('id', $checkpoint['response_id'])->find();
             if (!isset($spec['compact_id']) && count($generating) === 1
                 && !hash_equals((string) $checkpoint['request_hash'], $spec['request_hash'])
                 && self::safeUnsentRetryUnlocked($checkpoint, $old, $spec, $taskId)) {
@@ -2578,9 +2578,9 @@ final class ContextCompaction
                 throw new GatewayError('compaction_source_unavailable', '压缩源页面不可用，需要先确认任务状态。', 409);
             }
         }
-        $last = $db->table('gateway_response_jobs')->where('task_id', $taskId)->where('status', 'completed')->order([['rowid', 'DESC']])->limit(1)->find();
+        $last = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)->where('status', 'completed')->order([['rowid', 'DESC']])->limit(1)->find();
         if (is_array($epoch) && $epoch['status'] === 'retired') {
-            $sourceLast = $db->table('gateway_response_jobs')->where('task_id', $taskId)
+            $sourceLast = $db->table('gateway_response_jobs_read')->where('task_id', $taskId)
                 ->where('epoch_id', (string) $epoch['id'])->where('status', 'completed')
                 ->where('round_kind', 'text')->order([['rowid', 'DESC']])->limit(1)->find();
             if (is_array($sourceLast)) self::assertRetiredSourceReceiptsUnlocked($spec, $sourceLast, $taskId);
@@ -3031,7 +3031,7 @@ final class ContextCompaction
                 !empty($result['output_is_content_parts']))) return;
             throw new GatewayError('compaction_context_incomplete', '压缩请求中的旧工具回执与真实结果不一致，原记录已保留。', 409);
         }
-        $sources = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('task_id', $taskId)
+        $sources = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('task_id', $taskId)
             ->where('operation_kind', 'response')->order([['rowid', 'DESC']])->limit(1)
             ->select('id,context_json,compaction_epoch');
         $source = $sources[0] ?? null;
@@ -3153,7 +3153,7 @@ final class ContextCompaction
             if (!$inSource || !$inRequest) continue;
             $committedAt = (int)($row['committed_at'] ?? 0);
             if ($sameSecondReceipt !== null && $committedAt === (int)($sameSecondReceipt['completed_at'] ?? 0)) {
-                $producers = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $row['response_id'])
+                $producers = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $row['response_id'])
                     ->where('task_id', $taskId)->where('status', 'completed')->where('compact_id', $row['id'])->select('context_json');
                 $producer = $producers[0]['context_json'] ?? null;
                 if (!is_string($producer)) return 0;

@@ -11222,13 +11222,13 @@ JS;
         $db = SDB(null, 'medoo', 'sqlite');
         $fields = 'id,task_id,surface_id,prompt,submit_intent_at,accepted_at,submitted_document_nonce,'
             . 'baseline_users_json,transport_transaction_id,transport_stage_sent';
-        $current = $db->table('gateway_response_jobs')->where('id', $job['id'])->find($fields);
+        $current = $db->table('gateway_response_jobs_read')->where('id', $job['id'])->find($fields);
         if (!is_array($current)) throw new GatewayError('storage_unavailable', 'The browser Stop source could not be read.', 503);
         if ($mode !== 'regular' || (!empty($current['submit_intent_at']) && !empty($current['accepted_at']))) return $current;
         if (empty($surface['document_nonce']) || empty($job['command_id'])
             || ($job['surface_id'] ?? null) !== ($surface['id'] ?? null)
             || ($job['task_id'] ?? null) !== ($surface['task_id'] ?? null)) return $current;
-        $sources = $db->table('gateway_response_jobs')
+        $sources = $db->table('gateway_response_jobs_read')
             ->where('task_id', $job['task_id'])->where('surface_id', $surface['id'])
             ->where('command_id', $job['command_id'])->where('submitted_document_nonce', $surface['document_nonce'])
             ->where('submit_intent_at', '<>', null)->where('accepted_at', '<>', null)->limit(2)->select($fields);

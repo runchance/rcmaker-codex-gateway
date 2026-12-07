@@ -15,10 +15,10 @@ final class GatewayMaintenance
 {
     private const WAL_RECLAIM_BYTES = 64 * 1024 * 1024;
     private const WAL_RECLAIM_INTERVAL_SECONDS = 15;
-    private const WAL_RECLAIM_TAIL_FRAMES = 64;
 
     private bool $compressionChecked = false;
     private float $nextWalReclaimAt = 0;
+    private ?array $walCheckpoint = null;
     /** @param string $type Framework runtime. @param mixed $worker Owning worker. @param string $timer Framework timer class. */
     public function __construct($type, $worker, $timer)
     {
@@ -66,26 +66,25 @@ final class GatewayMaintenance
 
     private function maintainWal(): void
     {
-        $observeWrites = false;
         $now = hrtime(true) / 1e9;
-        if ($now >= $this->nextWalReclaimAt) {
-            $this->nextWalReclaimAt = $now + self::WAL_RECLAIM_INTERVAL_SECONDS;
-            $wal = (string) Config::get('gateway', 'database_file') . '-wal';
-            clearstatcache(true, $wal);
-            $bytes = @filesize($wal);
-            $observeWrites = $bytes !== false && $bytes >= self::WAL_RECLAIM_BYTES;
-        }
-        // Write-back continues during active work without an admission lock.
-        $checkpoint = Schema::checkpointWal($observeWrites);
-        if ($checkpoint['busy'] !== 0 || $checkpoint['frames'] < 0) return;
-        $fullyCheckpointed = $checkpoint['frames'] === $checkpoint['checkpointed'];
-        try {
-            if ($checkpoint['data_version'] !== null && ($fullyCheckpointed
-                || $checkpoint['frames'] - $checkpoint['checkpointed'] <= self::WAL_RECLAIM_TAIL_FRAMES)) {
-                TaskMaintenance::reclaimCheckpointedWal($checkpoint['data_version'], $checkpoint);
+        $wal = (string) Config::get('gateway', 'database_file') . '-wal';
+        clearstatcache(true, $wal);
+        $oversized = (int) @filesize($wal) >= self::WAL_RECLAIM_BYTES;
+        $previous = $this->walCheckpoint;
+        $this->walCheckpoint = null;
+        if ($oversized && $previous !== null && $now >= $this->nextWalReclaimAt) {
+            if (Schema::tryReclaimWal($previous) !== null) {
+                $this->nextWalReclaimAt = $now + self::WAL_RECLAIM_INTERVAL_SECONDS;
+                return;
             }
-        } finally {
-            if ($fullyCheckpointed) Schema::reclaimFreePages();
+        }
+        // Run a single checkpoint per tick. Bulk writes back through PASSIVE, outside
+        // both task admission and a SQLite writer lock.
+        $checkpoint = Schema::checkpointWal($oversized);
+        if ($checkpoint['busy'] !== 0 || $checkpoint['frames'] < 0) return;
+        if ($oversized) $this->walCheckpoint = $checkpoint;
+        if ($checkpoint['frames'] === $checkpoint['checkpointed']) {
+            Schema::reclaimFreePages();
         }
     }
 }

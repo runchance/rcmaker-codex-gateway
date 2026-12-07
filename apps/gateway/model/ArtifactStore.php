@@ -14,7 +14,7 @@ final class ArtifactStore
     public static function ingestDownload(string $responseId, string $sourceUrl, string $suggestedFilename, string $sourcePath, ?string $mimeType = null): array
     {
         Schema::initialize();
-        $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')->where('id', $responseId)->find();
+        $job = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs_read')->where('id', $responseId)->find();
         if (!is_array($job) || !is_string($job['task_id'] ?? null) || (string) $job['task_id'] === '') {
             throw new GatewayError('artifact_response_missing', '产物无法绑定到当前任务。', 409);
         }
