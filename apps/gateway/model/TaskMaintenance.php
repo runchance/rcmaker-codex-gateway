@@ -61,14 +61,17 @@ final class TaskMaintenance
             ->fetchAll(\PDO::FETCH_COLUMN) !== [];
     }
 
-    /** Attempt physical WAL reclamation only between task, browser and network operations. */
+    /**
+     * Attempt physical WAL reclamation only between task, browser and network operations.
+     * @param int $dataVersion Maintenance connection's version from before the completed checkpoint.
+     */
     public static function reclaimCheckpointedWal(int $dataVersion): void
     {
+        // Native capacity can stay reserved between rounds. Check live operations instead.
         $pending = DB('medoo', 'sqlite')->query("SELECT
             EXISTS(SELECT 1 FROM gateway_browser_commands WHERE status IN ('queued','running'))
             OR EXISTS(SELECT 1 FROM gateway_browser_surfaces WHERE status IN ('attaching','busy'))
-            OR EXISTS(SELECT 1 FROM gateway_network_tests WHERE status IN ('queued','running'))
-            OR EXISTS(SELECT 1 FROM gateway_subagent_slots WHERE status='held')")->fetchAll(\PDO::FETCH_COLUMN);
+            OR EXISTS(SELECT 1 FROM gateway_network_tests WHERE status IN ('queued','running'))")->fetchAll(\PDO::FETCH_COLUMN);
         if ((int) $pending[0] !== 0 || self::hasActiveWork()) return;
         // The activity queries run outside the guard. A new admission either has the shared
         // lock or has committed, which changes the checkpoint's connection-local data version.

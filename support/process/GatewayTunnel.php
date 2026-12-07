@@ -61,11 +61,13 @@ final class GatewayTunnel
                 if (microtime(true) < $this->nextAttempt) return;
                 TunnelRuntime::ensureReady();
                 $this->nextAttempt = microtime(true) + 5;
-            } catch (GatewayError $error) {
-                try { TunnelRuntime::noteFailure($error->errorCode); } catch (\Throwable) {}
-                $this->nextAttempt = microtime(true) + 15;
-            } catch (\Throwable) {
-                try { TunnelRuntime::noteFailure('TUNNEL_RUNTIME_ERROR'); } catch (\Throwable) {}
+            } catch (\Throwable $error) {
+                // A worker still waiting for schema initialization or tunnel ownership
+                // cannot publish a failure on behalf of the runtime.
+                if ($this->ownershipLock !== null) {
+                    $code = $error instanceof GatewayError ? $error->errorCode : 'TUNNEL_RUNTIME_ERROR';
+                    try { TunnelRuntime::noteFailure($code); } catch (\Throwable) {}
+                }
                 $this->nextAttempt = microtime(true) + 15;
             } finally {
                 $this->ticking = false;

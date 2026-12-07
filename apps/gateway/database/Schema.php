@@ -618,10 +618,7 @@ final class Schema
                 throw new \RuntimeException('WAL unavailable');
             }
             $db->query('PRAGMA synchronous=FULL');
-            // COMMIT must sync its own WAL records, not copy a historic backlog into the
-            // main file on the browser/API event loop. GatewayMaintenance owns PASSIVE
-            // checkpoints; no foreground connection installs SQLite's automatic hook.
-            $db->query('PRAGMA wal_autocheckpoint=0')->fetchAll();
+            // Connection setup in config/db.php leaves checkpoint I/O to GatewayMaintenance.
             // This only trims already-recycled allocation, never uncheckpointed records.
             $db->query('PRAGMA journal_size_limit=' . self::RECYCLED_WAL_BYTES)->fetchAll();
             $migrations = self::migrations();

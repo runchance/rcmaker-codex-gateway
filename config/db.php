@@ -7,7 +7,12 @@ return [
         'sqlite' => [
             'database' => RC\Config::get('gateway', 'database_file'),
             'prefix' => '',
-            'options' => ['option' => [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]],
+            'options' => [
+                'option' => [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION],
+                // SQLite starts every connection with its own automatic checkpoint hook.
+                // Apply the policy even if this worker is waiting for schema initialization.
+                'command' => ['PRAGMA wal_autocheckpoint=0'],
+            ],
         ],
     ],
 ];
