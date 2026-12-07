@@ -118,7 +118,8 @@ layui.use(['admin', 'layer'], function () {
         checking = true;
         try {
             const [codex, state] = await Promise.all([Gateway.request('/api/codex'), Gateway.prerequisites()]);
-            if (state.ready && installed(codex) && !stored(recoveryKey) && !state.browser?.profile_reset_required) {
+            if ((state.ready || state.recoveringAccount) && installed(codex)
+                && !stored(recoveryKey) && !state.browser?.profile_reset_required) {
                 startup.hidden = true; lockWorkspace(false); activateCurrent(true);
             } else openSetup(stored(recoveryKey) ? 'account' : 'initial');
         } catch (error) {

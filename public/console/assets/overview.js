@@ -328,8 +328,8 @@
     function render(state, labelsOnly = false) {
         snapshot = state;
         const network = state.network, tunnel = state.settings.tunnel || {}, connector = state.settings.connector || {};
-        const accountChecking = state.accountStatus === 'checking';
         const profileResetRequired = Boolean(state.browser.profile_reset_required);
+        const accountChecking = state.accountChecking && !profileResetRequired;
         badge('network-status', state.networkTested ? I18n.t('已完成') : I18n.t('待设置'), state.networkTested ? 'good' : 'pending');
         byId('network-detail').textContent = state.networkTested ? Gateway.describe(network.saved) : I18n.t('选择直连或 HTTP 代理。');
         byId('use-direct').hidden = state.networkTested; byId('open-network').textContent = state.networkTested ? I18n.t('修改网络') : I18n.t('设置网络');
@@ -346,7 +346,8 @@
             : state.modelReady
             ? I18n.t('已登录 · 模型已同步。')
             : (state.accountReady ? (state.modelError ? I18n.error(state.modelError, state.modelErrorCode) : I18n.t('已登录，正在同步模型。')) : (accountChecking ? I18n.t('正在检查登录状态…') : (state.runtimeReady ? I18n.t('登录后自动同步模型。') : I18n.t('请先准备运行组件。'))));
-        byId('open-login').textContent = state.accountReady && !profileResetRequired ? I18n.t('管理登录') : I18n.t('登录 ChatGPT');
+        byId('open-login').textContent = state.accountReady && !profileResetRequired ? I18n.t('管理登录')
+            : I18n.t(accountChecking ? '检查登录状态' : '登录 ChatGPT');
         if (!labelsOnly) {
             byId('open-login').disabled = !state.runtimeReady;
             byId('account-start').disabled = busy || profileResetRequired;

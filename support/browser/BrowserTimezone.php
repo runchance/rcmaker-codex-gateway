@@ -101,7 +101,7 @@ final class BrowserTimezone
      * @param string $socket Ownership-verified browser CDP WebSocket URL.
      * @param string $timezone Resolved IANA identifier; empty explicitly restores the host timezone.
      * @return bool True after existing pages are configured and future-page auto-attach is armed.
-     * @throws GatewayError A protocol failure must not be advertised as a synchronized browser.
+     * @throws \InvalidArgumentException If the resolved timezone identifier is invalid.
      */
     public function ensure(string $socket, string $timezone): bool
     {
@@ -115,16 +115,21 @@ final class BrowserTimezone
                     $this->retryAt = microtime(true) + [1, 3, 10, 30][min($this->retryAttempt++, 3)];
                     $failure = $this->error ?? reset($this->sessionErrors);
                     self::recordDiagnostic($failure);
-                    throw new GatewayError('BROWSER_TIMEZONE_APPLY_FAILED', '浏览器时区控制暂未就绪，正在自动重新检查；也可返回第一步调整时区。', 503);
+                    // Recheck this guard on its own transport. An already usable login/monitor
+                    // session stays attached while an automatic target is being configured.
+                    return false;
                 }
-                if (microtime(true) < $this->retryAt || $this->pending > 0 || !$this->client?->ready()) return false;
-                $failedSessions = array_keys($this->sessionErrors);
+                if (microtime(true) < $this->retryAt || !$this->client?->ready()) return false;
+                $failedSessions = array_keys(array_diff_key($this->sessionErrors, $this->sessions));
                 $rootFailed = $this->error !== null;
+                if (!$rootFailed && $failedSessions === []) return false;
                 $this->error = null;
-                $this->sessionErrors = [];
                 $this->retryAt = 0.0;
                 if ($rootFailed) $this->arm($this->client, $this->generation);
-                foreach ($failedSessions as $session) $this->configureSession($this->client, $session, $this->generation);
+                foreach ($failedSessions as $session) {
+                    unset($this->sessionErrors[$session]);
+                    $this->configureSession($this->client, $session, $this->generation);
+                }
                 return false;
             }
             $ready = $this->enabled && $this->pending === 0 && $this->client?->ready();

@@ -210,13 +210,16 @@
             && !['queued', 'running'].includes(tunnel.preparation?.status));
         const browserBound = !!(browser && browser.status === 'ready' && savedRevision > 0 && Number(browser.network_revision) === savedRevision);
         const accountStatus = browser && browser.setup ? (browser.setup.account || 'not_checked') : 'not_checked';
+        const recoveringAccount = !!(networkTested && runtimeReady && !profileResetRequired && browser?.setup_completed
+            && ['checking', 'needs_check'].includes(accountStatus));
+        const accountChecking = accountStatus === 'checking' || recoveringAccount;
         const accountReady = !!(!profileResetRequired && browserBound && accountStatus === 'ready');
         const modelReady = !!(!profileResetRequired && model && model.ready);
         const tunnelBound = !!(savedRevision > 0 && Number(tunnel.network_revision) === savedRevision);
         const toolsReady = !!(!profileResetRequired && settings && settings.mcp_enabled && tunnel.configured && tunnel.status === 'ready' && tunnelBound && connector.verified);
         return {
             ready: networkTested && runtimeReady && accountReady && modelReady && toolsReady,
-            networkTested, runtimeReady, accountStatus, accountReady, modelReady, toolsReady,
+            networkTested, runtimeReady, accountStatus, accountReady, accountChecking, recoveringAccount, modelReady, toolsReady,
             modelError: model && model.error ? model.error : '',
             modelErrorCode: model && model.errorCode ? model.errorCode : ''
         };
@@ -255,7 +258,7 @@
         if (!state.networkTested) state.message = I18n.t('先完成网络连接。');
         else if (!state.runtimeReady) state.message = I18n.t('先准备运行组件。');
         else if (state.browser.profile_reset_required) state.message = I18n.t('内置 Chrome 登录资料清理未完成，请到首页第 3 步继续清空。');
-        else if (!state.accountReady) state.message = state.accountStatus === 'checking' ? I18n.t('正在确认 ChatGPT 登录状态…') : I18n.t('先完成 ChatGPT 登录。');
+        else if (!state.accountReady) state.message = state.accountChecking ? I18n.t('正在确认 ChatGPT 登录状态…') : I18n.t('先完成 ChatGPT 登录。');
         else if (!state.modelReady) state.message = I18n.t('ChatGPT 已登录，但模型连接尚未通过。');
         else if (!state.toolsReady) state.message = I18n.t('先完成 Codex 工具连接。');
         else state.message = I18n.t('运行准备已完成。');
@@ -329,7 +332,7 @@
                 if (notice) notice.remove();
                 return state;
             }
-            if (admittedState) {
+            if (admittedState || state.recoveringAccount) {
                 removePrerequisiteMask();
                 if (quietAfterAdmission) {
                     const notice = document.getElementById('gateway-prerequisite-notice');

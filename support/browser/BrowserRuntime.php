@@ -3688,12 +3688,10 @@ JS;
             $this->browserTimezoneId ??= BrowserTimezone::resolve(NetworkSettings::revision((int) $state['network_revision']));
             return $this->browserTimezone->ensure($socket, $this->browserTimezoneId);
         } catch (GatewayError $error) {
-            // A transient target/CDP error is repaired on its own session with bounded backoff.
-            // Closing this guard here would remove timezone overrides from every healthy task page.
-            if ($error->errorCode !== 'BROWSER_TIMEZONE_APPLY_FAILED') {
-                $this->browserTimezoneFailure = $error;
-                $this->browserTimezone->close();
-            }
+            // Explicit configuration or resolution failures still block startup. Transient
+            // protocol failures are handled inside the timezone guard without closing either CDP connection.
+            $this->browserTimezoneFailure = $error;
+            $this->browserTimezone->close();
             $this->connectionFailed($error->errorCode, ['code' => 0, 'message' => $error->getMessage()]);
             return false;
         }
