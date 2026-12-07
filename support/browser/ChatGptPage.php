@@ -437,13 +437,16 @@ JS));
     /**
      * Inspect the first picker and its composer before reading model capabilities.
      * @param bool $moveFocus Whether to request focus when the model control is interactive and the picker is closed.
+     * @param array{url:string,document_id:string}|null $expectedDocument Pin both identities during delayed preparation.
      * @return string CDP expression returning the control's focus, picker state, and any blocker.
      * @throws \JsonException If the shared DOM selectors cannot be encoded.
      */
-    public static function initialEffortControlExpression(bool $moveFocus): string
+    public static function initialEffortControlExpression(bool $moveFocus, ?array $expectedDocument = null): string
     {
         $picker = json_encode(self::EFFORT_MENU, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        return self::wrap(str_replace(['__MOVE_FOCUS__','__PICKER__'], [$moveFocus ? 'true' : 'false', $picker], <<<'JS'
+        return self::wrap(strtr(<<<'JS'
+const documentFacts={url:String(location.href),document_id:Number.isFinite(performance.timeOrigin)?String(performance.timeOrigin):''};
+const running=!!generationStop()||generationStopConfirmation().present;
 const inspectControl=()=>{
     const composers=[...document.querySelectorAll(COMPOSER)].filter(visible);
     const composer=composers.length===1?composers[0]:null;
@@ -471,8 +474,8 @@ if(__MOVE_FOCUS__&&before.interactable&&!before.ok&&!before.picker_open)before.c
 const after=__MOVE_FOCUS__?inspectControl():before;
 // ChatGPT can replace the controlled button during focus. Verify the current node.
 const {control,interactable,...facts}=after;
-return {...facts,remounted:control!==null&&control!==before.control};
-JS));
+return {...facts,...documentFacts,interactable,generation_running:running,remounted:control!==null&&control!==before.control};
+JS, ['__MOVE_FOCUS__'=>$moveFocus ? 'true' : 'false', '__PICKER__'=>$picker]), idleModelDocument: $expectedDocument);
     }
 
     /** Dismiss only the optional Google-app setup dialog that appears immediately after sign-in. */
@@ -491,8 +494,13 @@ close[0].click();return {ok:true,dismissed:true};
 JS);
     }
 
-    /** Read model identity and separately scoped availability from the owned effort picker. */
-    public static function effortSliderExpression(): string
+    /**
+     * Read model identity and availability from the owned effort picker.
+     * @param array{url:string,document_id:string}|null $expectedDocument Document to confirm after delayed preparation.
+     * @return string CDP expression returning the picker state.
+     * @throws \JsonException If the expected document cannot be encoded.
+     */
+    public static function effortSliderExpression(?array $expectedDocument = null): string
     {
         $container = json_encode(self::EFFORT_SLIDER_CONTAINER, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         return self::wrap(str_replace('__CONTAINER__', $container, <<<'JS'
@@ -527,7 +535,7 @@ const effort_locks=ticks.length===max-min+1?ticks.map(el=>el.getAttribute('data-
 return {ok:true,open:true,owner_focused:document.activeElement===owner,generation_running:!!generationStop(),account_plan:accountPlan(),min,max,value,option_count:max-min+1,extra_high_available:max-min+1>=4,pro_available:max-min+1>=5,pro_supported,family_options,descriptions,
     value_text:String(slider.getAttribute('aria-valuetext')||'').trim().slice(0,500),selected_disabled:slider.getAttribute('aria-disabled')==='true'||owner?.getAttribute('aria-disabled')==='true',
     pro_disabled:pro?.getAttribute('aria-disabled')==='true',pro_detail:quota_labels.join(' | '),quota_labels,effort_locks};
-JS));
+JS), idleModelDocument: $expectedDocument);
     }
     /**
      * Select a family inside the active picker, opening its advanced view once.
@@ -2210,13 +2218,22 @@ JS
         ));
     }
 
-    /** Compose shared DOM readers, retaining old citation bytes only for a resumed published generation. */
-    private static function wrap(string $body, bool $legacyCitations = false): string
+    /** Compose shared DOM readers and optionally fence model preparation to an idle document. */
+    private static function wrap(string $body, bool $legacyCitations = false, ?array $idleModelDocument = null): string
     {
         $composer = json_encode(self::COMPOSER, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $user = json_encode(self::USER, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $assistant = json_encode(self::ASSISTANT, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $effortControl = json_encode(self::EFFORT_CONTROL, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        $documentGuard = '';
+        if ($idleModelDocument !== null) {
+            $documentGuard = 'const expectedDocument=' . json_encode($idleModelDocument, JSON_THROW_ON_ERROR) . ';' . <<<'JS'
+if(String(location.href)!==expectedDocument.url||String(performance.timeOrigin)!==expectedDocument.document_id)
+    return {ok:false,code:'CHATGPT_MODEL_DOCUMENT_CHANGED'};
+if(generationStop()||generationStopConfirmation().present)
+    return {ok:false,generation_running:true,code:'CHATGPT_MODEL_CONTROL_BUSY'};
+JS;
+        }
         return '(function(){const COMPOSER=' . $composer . ',USER=' . $user . ',ASSISTANT=' . $assistant . ',MODEL_CONTROL=' . $effortControl . ';'
             . 'const legacyCitations=' . ($legacyCitations ? 'true' : 'false') . ';'
             . <<<'JS'
@@ -3233,6 +3250,6 @@ const semanticMarkdownSegments=(roots,running,responseId)=>{
     return segments.map((segment,index)=>({...segment,streamable:index<segments.length-1&&!segment.pending_links&&!segment.pending_layout}));
 };
 JS
-            . $body . '})()';
+            . $documentGuard . $body . '})()';
     }
 }

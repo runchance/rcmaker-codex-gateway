@@ -9,32 +9,48 @@ final class OwnedRuntime
 {
     public const LAUNCH_ACK_TIMEOUT = 1;
     public const LAUNCH_ACK_UNCONFIRMED = 2;
+    public const VERIFIED_COPY_UNAVAILABLE = 3;
     private const WINDOWS_CHROME_LAUNCH_ACK_SECONDS = 45;
 
     /**
      * Give a Windows runtime a project-unique image name, keeping its signed bytes and DLL directory.
      * The name also identifies detached children after a root crash. Unix uses a private process group.
+     * @param string $source Installed executable path.
+     * @param string $scope Private runtime storage root.
+     * @param string $role Owned process role.
      * @param array<string,?string>|null $verifiedHashes Hashes relative to the verified Chrome executable directory.
+     * @param bool $existingCopyOnly Verify an entire existing Windows Chrome copy without repairing it.
+     * @return string The executable verified for this launch.
      * @throws RuntimeException when a verified private copy cannot be prepared.
      */
-    public static function executable(string $source, string $scope, string $role, ?array $verifiedHashes = null): string
+    public static function executable(string $source, string $scope, string $role, ?array $verifiedHashes = null,
+        bool $existingCopyOnly = false): string
     {
         $source = realpath($source) ?: throw new RuntimeException('Runtime executable missing.');
         $scope = realpath($scope) ?: throw new RuntimeException('Runtime scope missing.');
         if (!self::inside($source, $scope) || !preg_match('/\A[a-z]{3,16}\z/', $role)) {
             throw new RuntimeException('Runtime executable escaped its private scope.');
         }
+        if ($existingCopyOnly && (PHP_OS_FAMILY !== 'Windows' || $role !== 'chrome' || !$verifiedHashes)) {
+            throw new RuntimeException('An existing Chrome copy requires a Windows runtime manifest.');
+        }
         if (PHP_OS_FAMILY !== 'Windows') return $source;
         // Installed vendor directories are intentionally read-only. Keep the executable and its
         // DLL/resources in a separate private launch directory instead of changing vendor files.
         $directory = $scope . '/.owned/' . $role . '/' . substr(hash('sha256', dirname($source)), 0, 16);
+        if ($existingCopyOnly && !is_dir($directory)) throw new RuntimeException('Private launch copy is missing.');
         if (!is_dir($directory) && !mkdir($directory, 0700, true) && !is_dir($directory)) throw new RuntimeException('Private launch directory unavailable.');
         if (!self::inside(realpath($directory) ?: '', $scope)) throw new RuntimeException('Private launch directory escaped scope.');
         $target = $directory . DIRECTORY_SEPARATOR . self::imageName($scope, $role);
+        if (is_link($target . '.lock')) throw new RuntimeException('Unexpected link in the runtime copy lock.');
         $lock = fopen($target . '.lock', 'c');
         if ($lock === false || !flock($lock, LOCK_EX)) throw new RuntimeException('Runtime copy lock unavailable.');
         try {
             $executable = basename($source);
+            if ($existingCopyOnly) {
+                self::verifyExistingBrowserCopy($directory, basename($target), $executable, $verifiedHashes);
+                return $target;
+            }
             $hash = self::sourceHash($source, $executable, $verifiedHashes);
             if (str_contains($role, 'chrome')) {
                 self::copyResources(dirname($source), $directory, $executable, $verifiedHashes);
@@ -45,6 +61,34 @@ final class OwnedRuntime
             flock($lock, LOCK_UN);
             fclose($lock);
         }
+    }
+
+    /** Check every launch file's bytes and reject files without an expected digest. */
+    private static function verifyExistingBrowserCopy(string $directory, string $target, string $source, array $hashes): void
+    {
+        if (!isset($hashes[$source]) || isset($hashes[$target]) || isset($hashes[$target . '.lock'])) {
+            throw new RuntimeException('Private browser manifest cannot be matched to the launch copy.');
+        }
+        $hashes[$target] = $hashes[$source];
+        unset($hashes[$source]);
+        $directory = realpath($directory) ?: throw new RuntimeException('Private launch directory unavailable.');
+        $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::SELF_FIRST);
+        foreach ($iterator as $item) {
+            $path = $item->getPathname();
+            if ($item->isLink() || !self::inside(realpath($path) ?: '', $directory)) {
+                throw new RuntimeException('Private launch copy escaped its directory.');
+            }
+            if ($item->isDir()) continue;
+            $relative = str_replace('\\', '/', substr($path, strlen($directory) + 1));
+            if ($relative === $target . '.lock' && $item->isFile()) continue;
+            $hash = $hashes[$relative] ?? null;
+            if (!is_string($hash) || !$item->isFile() || $hash !== @hash_file('sha256', $path)) {
+                throw new RuntimeException('Private launch copy does not match the browser manifest.');
+            }
+            unset($hashes[$relative]);
+        }
+        if ($hashes !== []) throw new RuntimeException('Private launch copy is incomplete.');
     }
 
     /** Copy immutable browser resources into its private launch directory; never write through a vendor hardlink. */
@@ -100,10 +144,27 @@ final class OwnedRuntime
         return 'rcmaker-' . substr(hash('sha256', strtolower(str_replace('\\', '/', $scope))), 0, 24) . '-' . $role . '.exe';
     }
 
-    /** @return array{process:resource,control:resource,pid:int,guardian_pid:int,path:string} */
-    public static function launch(array $command, array $environment, string $scope, string $role, string $log, ?array $verifiedHashes = null): array
+    /**
+     * Verify the executable before starting its single guardian.
+     * @param array $command Executable and argument vector.
+     * @param array $environment Private child environment.
+     * @param string $scope Runtime storage root.
+     * @param string $role Owned process role.
+     * @param string $log Child log path.
+     * @param array|null $verifiedHashes Resource digests for Windows Chrome.
+     * @param bool $existingCopyOnly Require an intact existing browser snapshot.
+     * @return array{process:resource,control:resource,pid:int,guardian_pid:int,path:string}
+     * @throws RuntimeException VERIFIED_COPY_UNAVAILABLE only if the warm path stops before creating a process.
+     */
+    public static function launch(array $command, array $environment, string $scope, string $role, string $log,
+        ?array $verifiedHashes = null, bool $existingCopyOnly = false): array
     {
-        $command[0] = self::executable((string) $command[0], $scope, $role, $verifiedHashes);
+        try {
+            $command[0] = self::executable((string) $command[0], $scope, $role, $verifiedHashes, $existingCopyOnly);
+        } catch (RuntimeException $error) {
+            if (!$existingCopyOnly) throw $error;
+            throw new RuntimeException('The existing browser launch copy could not be verified.', self::VERIFIED_COPY_UNAVAILABLE, $error);
+        }
         $listener = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
         if ($listener === false) throw new RuntimeException('Runtime control channel unavailable.');
         $token = bin2hex(random_bytes(32));

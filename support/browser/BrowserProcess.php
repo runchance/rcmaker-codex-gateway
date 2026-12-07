@@ -5,6 +5,7 @@ namespace support\browser;
 use RC\Config;
 use app\gateway\model\BrowserState;
 use app\gateway\model\GatewayError;
+use support\process\OwnedRuntime;
 
 /** Detects and owns only browser processes launched with this product's dedicated profile and loopback CDP port. */
 final class BrowserProcess
@@ -93,7 +94,8 @@ final class BrowserProcess
         if ($revision['mode'] === 'manual' && ($revision['username'] !== '' || $revision['protected_password'] !== null)) {
             throw new GatewayError('BROWSER_PROXY_AUTH_UNSUPPORTED', '受控浏览器暂不支持需要用户名/密码的代理，请使用无认证 HTTP 代理。', 422);
         }
-        $browser = self::select($preference, $revision);
+        $candidate = in_array($preference, ['auto', 'bundled'], true) ? ChromeForTestingRuntime::windowsLaunchCandidate() : null;
+        $browser = $candidate ?? self::select($preference, $revision);
         $profile = self::privateDirectory('browser_profile_dir', 'Profile');
         $cache = self::privateDirectory('browser_cache_dir', 'Cache');
         $temp = self::privateDirectory('browser_temp_dir', 'Temp');
@@ -105,7 +107,6 @@ final class BrowserProcess
         @unlink($chromeLog);
         @unlink($stderrTarget);
         $args = [
-            $browser['path'],
             '--user-data-dir=' . $profile,
             '--disk-cache-dir=' . $cache,
             '--remote-debugging-address=127.0.0.1',
@@ -134,17 +135,28 @@ final class BrowserProcess
             $args[] = '--no-proxy-server';
         }
         $args[] = self::initialUrl($initialUrl);
-        $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $environment = self::privateEnvironment($home, $cache, $temp);
+        $runtimeDirectory = (string) Config::get('gateway', 'browser_runtime_dir');
+        $launch = static fn (array $runtime, bool $existingCopyOnly): array => OwnedRuntime::launch(
+            [$runtime['path'], ...$args], $environment, $runtimeDirectory, 'chrome', $stderrTarget,
+            $runtime['verified_launch_hashes'] ?? null, $existingCopyOnly);
         try {
-            $owned = \support\process\OwnedRuntime::launch($args, $environment,
-                (string) Config::get('gateway', 'browser_runtime_dir'), 'chrome', $stderrTarget,
-                $browser['verified_launch_hashes'] ?? null);
+            try {
+                $owned = $launch($browser, $candidate !== null);
+                if ($candidate !== null) {
+                    error_log('[browser] selected provider=bundled kind=chrome version=' . $browser['version'] . ' verification=private_copy');
+                }
+            } catch (\RuntimeException $error) {
+                if ($candidate === null || $error->getCode() !== OwnedRuntime::VERIFIED_COPY_UNAVAILABLE) throw $error;
+                // Only a pre-launch verification failure may fall back to installation or repair.
+                $browser = self::select($preference, $revision);
+                $owned = $launch($browser, false);
+            }
         } catch (\RuntimeException $error) {
             throw match ($error->getCode()) {
-                \support\process\OwnedRuntime::LAUNCH_ACK_TIMEOUT =>
+                OwnedRuntime::LAUNCH_ACK_TIMEOUT =>
                     new GatewayError('BROWSER_LAUNCH_ACK_TIMEOUT', '等待内置 Chrome 启动确认超时。请查看浏览器启动日志后重试。', 503),
-                \support\process\OwnedRuntime::LAUNCH_ACK_UNCONFIRMED =>
+                OwnedRuntime::LAUNCH_ACK_UNCONFIRMED =>
                     new GatewayError('BROWSER_LAUNCH_ACK_UNCONFIRMED', '未收到有效的 Chrome 启动确认。请查看浏览器启动日志。', 503),
                 default => $error,
             };

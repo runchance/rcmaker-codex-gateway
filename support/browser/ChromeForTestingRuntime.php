@@ -34,8 +34,7 @@ final class ChromeForTestingRuntime
     }
 
     /**
-     * Lightweight setup-page projection. Launch still calls installed()/ensure(), which performs
-     * the complete integrity verification before any executable is trusted.
+     * Lightweight setup-page projection. The launch path verifies the actual runtime files.
      * @return array{installed:bool,version:?string,platform:?string}
      */
     public static function status(): array
@@ -70,14 +69,34 @@ final class ChromeForTestingRuntime
         ];
     }
 
-    /** Return a valid installed Runtime without any network access. */
+    /**
+     * Fully verify the installed runtime without network access.
+     * @param array|null $platform Platform metadata, defaulting to this host.
+     * @param string|null $root Private runtime root, defaulting to configured storage.
+     * @return array|null Installed runtime metadata when the source files match their manifest.
+     */
     public static function installed(?array $platform = null, ?string $root = null): ?array
     {
-        $platform ??= self::platform();
-        $root ??= self::root();
+        return self::readInstalledRuntime($platform ?? self::platform(), $root ?? self::root(), false);
+    }
+
+    /**
+     * Read Windows install metadata for warm launch. The private launch copy must still pass byte verification.
+     * @param string|null $root Private runtime root, defaulting to configured storage.
+     * @return array|null Manifest and expected hashes suitable only for verifying an existing private copy.
+     */
+    public static function windowsLaunchCandidate(?string $root = null): ?array
+    {
+        if (PHP_OS_FAMILY !== 'Windows') return null;
+        return self::readInstalledRuntime(self::platform(), $root ?? self::root(), true);
+    }
+
+    /** Resolve the published manifest and choose source or private-copy verification. */
+    private static function readInstalledRuntime(array $platform, string $root, bool $launchCandidate): ?array
+    {
         $manifest = rtrim($root, '\\/') . DIRECTORY_SEPARATOR . 'installed.json';
         if (!is_file($manifest)) return null;
-        $raw = @file_get_contents($manifest);
+        $raw = @file_get_contents($manifest, false, null, 0, 64 * 1024 + 1);
         if (!is_string($raw) || strlen($raw) > 64 * 1024) return null;
         try { $data = json_decode($raw, true, 32, JSON_THROW_ON_ERROR); } catch (\Throwable) { return null; }
         if (!is_array($data)
@@ -99,10 +118,13 @@ final class ChromeForTestingRuntime
         $expectedIntegrity = 'stable/' . $data['version'] . '/' . self::INTEGRITY_FILE;
         if ($integrityRelative !== $expectedIntegrity) return null;
         $versionRoot = rtrim($root, '\\/') . DIRECTORY_SEPARATOR . 'stable' . DIRECTORY_SEPARATOR . $data['version'];
+        $relativeExecutable = substr($relative, strlen($versionPrefix));
         $unixPermissions = PHP_OS_FAMILY !== 'Windows' && ($platform['os'] ?? '') !== 'windows';
-        $entries = self::verifiedIntegrity($versionRoot, (string) $data['integrity_sha256'], $unixPermissions);
+        $entries = $launchCandidate
+            ? self::windowsLaunchIntegrity($versionRoot, $data['integrity_sha256'], $relativeExecutable, $platform)
+            : self::verifiedIntegrity($versionRoot, $data['integrity_sha256'], $unixPermissions);
         if ($entries === null) return null;
-        return self::browserRecord($data, $path, substr($relative, strlen($versionPrefix)), $entries);
+        return self::browserRecord($data, $path, $relativeExecutable, $entries);
     }
 
     /** Ensure a Runtime exists, installing Stable only when no valid local Runtime is present. */
@@ -588,11 +610,8 @@ final class ChromeForTestingRuntime
      */
     private static function verifiedIntegrity(string $versionRoot, string $expectedHash, bool $requireUnixPermissions = false, bool $checkPermissions = true): ?array
     {
-        $path = rtrim($versionRoot, '\\/') . DIRECTORY_SEPARATOR . self::INTEGRITY_FILE;
-        $raw = @file_get_contents($path);
-        if (!is_string($raw) || strlen($raw) > 32 * 1024 * 1024 || !hash_equals($expectedHash, hash('sha256', $raw))) return null;
-        try { $data = json_decode($raw, true, 64, JSON_THROW_ON_ERROR); } catch (\Throwable) { return null; }
-        if (!is_array($data) || !in_array($data['schema'] ?? null, [1, 2], true) || !is_array($data['files'] ?? null)) return null;
+        $data = self::readIntegrityManifest($versionRoot, $expectedHash);
+        if ($data === null) return null;
         if ($requireUnixPermissions && $data['schema'] !== 2) return null;
         $expected = $data['files'];
         if ($data['schema'] === 2) {
@@ -609,8 +628,39 @@ final class ChromeForTestingRuntime
         return $actual === $expected ? $actual : null;
     }
 
-    /** @return array<string,array>|null Content records, optionally binding each regular file's executable intent. */
-    private static function integrityEntries(string $versionRoot, bool $includePermissions = false): ?array
+    /** Parse a bounded integrity manifest only if its digest matches the installed record. */
+    private static function readIntegrityManifest(string $versionRoot, string $expectedHash): ?array
+    {
+        $path = rtrim($versionRoot, '\\/') . DIRECTORY_SEPARATOR . self::INTEGRITY_FILE;
+        $limit = 32 * 1024 * 1024;
+        $raw = @file_get_contents($path, false, null, 0, $limit + 1);
+        if (!is_string($raw) || strlen($raw) > $limit || !hash_equals($expectedHash, hash('sha256', $raw))) return null;
+        try { $data = json_decode($raw, true, 64, JSON_THROW_ON_ERROR); } catch (\Throwable) { return null; }
+        return is_array($data) && in_array($data['schema'] ?? null, [1, 2], true) && is_array($data['files'] ?? null) ? $data : null;
+    }
+
+    /** Check the normal Windows install layout before hashing the separate, actual launch copy. */
+    private static function windowsLaunchIntegrity(string $versionRoot, string $expectedHash, string $executable, array $platform): ?array
+    {
+        $prefix = 'chrome-' . $platform['cft_platform'] . '/';
+        if ($executable !== $prefix . 'chrome.exe' || is_link($versionRoot) || is_link($versionRoot . '/' . $executable)) return null;
+        $data = self::readIntegrityManifest($versionRoot, $expectedHash);
+        if (($data['schema'] ?? null) !== 1 || !isset($data['files'][$executable])) return null;
+        $files = $data['files'];
+        foreach ($files as $relative => $entry) {
+            if (!is_string($relative) || !str_starts_with($relative, $prefix) || self::safeRelative($relative) !== $relative
+                || !is_array($entry) || ($entry['type'] ?? '') !== 'file'
+                || !is_string($entry['sha256'] ?? null) || !preg_match('/\A[a-f0-9]{64}\z/', $entry['sha256'])) return null;
+        }
+        return self::integrityEntries($versionRoot, false, $files) === $files ? $files : null;
+    }
+
+    /**
+     * Enumerate contents and optionally executable intent. With expected digests, inspect source
+     * metadata only because the caller will hash the separate copy before executing it.
+     * @return array<string,array>|null Records for all regular files and links.
+     */
+    private static function integrityEntries(string $versionRoot, bool $includePermissions = false, ?array $expectedFiles = null): ?array
     {
         if (!is_dir($versionRoot)) return null;
         $root = rtrim($versionRoot, '\\/');
@@ -633,7 +683,7 @@ final class ChromeForTestingRuntime
                 }
                 if ($info->isDir()) continue;
                 if (!$info->isFile()) return null;
-                $hash = @hash_file('sha256', $full);
+                $hash = $expectedFiles === null ? @hash_file('sha256', $full) : ($expectedFiles[$relative]['sha256'] ?? null);
                 if (!is_string($hash)) return null;
                 $entries[$relative] = ['type' => 'file', 'size' => (int) $info->getSize(), 'sha256' => $hash];
                 if ($includePermissions) $entries[$relative]['executable'] = ($info->getPerms() & 0111) !== 0;

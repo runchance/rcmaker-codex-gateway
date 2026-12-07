@@ -52,8 +52,10 @@ final class BrowserRuntime
     private const SETUP_VIEWER_AUTOMATION_PAUSE_SECONDS = 20;
     private const IDLE_TASK_RECONCILE_SECONDS = 10.0;
     private const IDLE_CAPABILITY_REFRESH_SECONDS = BrowserState::IDLE_CAPABILITY_REFRESH_SECONDS;
-    /** Fresh Temporary Chat pages can expose the composer before the model picker hydrates. */
+    /** Allow the initial picker to render and receive focus. */
     private const TASK_MODEL_CONTROL_READY_SECONDS = 30.0;
+    /** A positively disabled control can outlive the interaction stage while its document loads. */
+    private const TASK_MODEL_HYDRATION_SECONDS = 180.0;
     private const TASK_SEND_READY_SECONDS = 60.0;
     /** An intact draft can wait longer for the browser to finish loading its chat history. */
     private const TASK_SEND_DISABLED_GRACE_SECONDS = 120.0;
@@ -5488,20 +5490,30 @@ JS;
 
     /** Open the initial picker only after scoped focus, or read an already open picker. */
     private function openTaskEffortMenu(string $responseId, bool $recover, float $deadline, int $reopenAttempts = 0,
-        ?array $owner = null, bool $readback = false): void
+        ?array $owner = null, bool $readback = false, ?array $hydratedDocument = null): void
     {
         $owner ??= $this->modelReadbackOwner($responseId);
         if ($owner === null || $this->modelReadbackOwner($responseId) !== $owner) return;
+        if ($hydratedDocument !== null && !$this->ownsUnsentTaskDocument($responseId, $owner)) return;
         $remaining = $deadline - microtime(true);
-        $this->evaluateModelSelection($responseId, WebModelPage::initialEffortControlExpression(!$readback && $remaining > 0.0),
-            function ($error, $focused) use ($responseId, $recover, $deadline, $reopenAttempts, $owner, $readback): void {
+        $this->evaluateModelSelection($responseId, WebModelPage::initialEffortControlExpression(!$readback && $remaining > 0.0, $hydratedDocument),
+            function ($error, $focused) use ($responseId, $recover, $deadline, $reopenAttempts, $owner, $readback, $hydratedDocument): void {
                 if ($this->modelReadbackOwner($responseId) !== $owner) return;
                 $focused = is_array($focused) ? $focused : [];
+                if ($hydratedDocument !== null && !$this->ownsUnsentTaskDocument($responseId, $owner)) return;
+                if ($error === null && in_array($focused['code'] ?? null,
+                    ['CHATGPT_MODEL_DOCUMENT_CHANGED', 'CHATGPT_MODEL_CONTROL_BUSY'], true)) {
+                    $this->failInitialEffortControl($responseId, $recover, $owner, null, $focused);
+                    return;
+                }
+                if ($error === null && $reopenAttempts === 0 && $hydratedDocument === null
+                    && ($focused['code'] ?? '') === 'CHATGPT_MODEL_CONTROL_DISABLED'
+                    && $this->deferDisabledTaskEffortControl($responseId, $recover, $deadline, $owner, $focused)) return;
                 if (microtime(true) >= $deadline) {
                     $this->failInitialEffortControl($responseId, $recover, $owner, $error, $focused);
                     return;
                 }
-                $readSlider = fn() => $this->waitTaskEffortSlider($responseId, $recover, $deadline, $reopenAttempts, $owner);
+                $readSlider = fn() => $this->waitTaskEffortSlider($responseId, $recover, $deadline, $reopenAttempts, $owner, $hydratedDocument);
                 if ($error === null && (!empty($focused['picker_open']) || !empty($focused['ok']))) {
                     if (!empty($focused['expanded'])) {
                         $readSlider();
@@ -5520,8 +5532,8 @@ JS;
                 // Focus may land after the synchronous return or a delayed CDP result.
                 // Read the current element before requesting focus again.
                 $retry = fn() => Timer::add(0.15, fn() => $this->openTaskEffortMenu(
-                    $responseId, $recover, $deadline, $reopenAttempts, $owner, !$readback), null, false);
-                if ($readback && $error === null && !empty($focused['modal_count'])) {
+                    $responseId, $recover, $deadline, $reopenAttempts, $owner, !$readback, $hydratedDocument), null, false);
+                if ($readback && $hydratedDocument === null && $error === null && !empty($focused['modal_count'])) {
                     $this->evaluateModelSelection($responseId, WebModelPage::dismissOptionalSetupDialogExpression(),
                         static function () use ($retry): void { $retry(); },
                         min(10.0, max(0.1, $deadline - microtime(true))));
@@ -5529,6 +5541,59 @@ JS;
                 }
                 $retry();
             }, min(10.0, max(0.1, $remaining)));
+    }
+
+    /** A native disabled picker is a preparation state. Count interactive focus only after hydration. */
+    private function deferDisabledTaskEffortControl(string $responseId, bool $recover, float $focusDeadline,
+        array $owner, array $observed): bool
+    {
+        $turn = $this->chatGptTurns[$responseId] ?? null;
+        $document = ['url'=>(string) ($observed['url'] ?? ''), 'document_id'=>(string) ($observed['document_id'] ?? '')];
+        if (!is_array($turn) || ($turn['operation_kind'] ?? 'response') !== 'response' || !empty($turn['steering_send_marker'])
+            || !empty($turn['sent_at']) || !empty($turn['accepted']) || !empty($turn['continuation_sending'])
+            || !empty($turn['transport_stage_sent']) || !empty($turn['transport_stage_acked'])
+            || (int) ($observed['count'] ?? 0) !== 1 || ($observed['generation_running'] ?? null) !== false
+            || $document['document_id'] === '') return false;
+        $newRegularChat = ($turn['web_chat']['mode'] ?? '') === 'regular' && empty($turn['web_chat']['conversation_id']);
+        if (!$this->taskChatMatches($responseId, $document['url'], $newRegularChat)) return false;
+        // The outer limit is anchored to the original model-preparation attempt, not each observation.
+        $deadline = min((float) $turn['deadline'], $focusDeadline + self::TASK_MODEL_HYDRATION_SECONDS - self::TASK_MODEL_CONTROL_READY_SECONDS);
+        if (microtime(true) >= $deadline) return false;
+        if (!$this->ownsUnsentTaskDocument($responseId, $owner)) return true;
+        self::writeBrowserDiagnostic(['event'=>'initial_effort_control_hydrating', 'command_id'=>(int) $turn['command_id'],
+            'remaining_ms'=>(int) round(($deadline - microtime(true)) * 1000)]);
+        $this->waitForEnabledTaskEffortControl($responseId, $recover, $deadline, $owner, $document);
+        return true;
+    }
+
+    /** Read the original disabled control until it can be used, without clicking, navigating or sending. */
+    private function waitForEnabledTaskEffortControl(string $responseId, bool $recover, float $deadline,
+        array $owner, array $document): void
+    {
+        if ($this->modelReadbackOwner($responseId) !== $owner) return;
+        $this->evaluateModelSelection($responseId, WebModelPage::initialEffortControlExpression(false, $document),
+            function ($error, $state) use ($responseId, $recover, $deadline, $owner, $document): void {
+                if ($this->modelReadbackOwner($responseId) !== $owner) return;
+                $state = is_array($state) ? $state : [];
+                $now = microtime(true);
+                $blocked = $error === null && in_array($state['code'] ?? null,
+                    ['CHATGPT_MODEL_DOCUMENT_CHANGED', 'CHATGPT_MODEL_CONTROL_BUSY'], true);
+                if ($blocked || $now >= $deadline) {
+                    if ($this->ownsUnsentTaskDocument($responseId, $owner)) {
+                        $this->failInitialEffortControl($responseId, $recover, $owner, $error, $state);
+                    }
+                    return;
+                }
+                if ($error === null && ($state['url'] ?? null) === $document['url']
+                    && ($state['document_id'] ?? null) === $document['document_id'] && ($state['generation_running'] ?? null) === false
+                    && (!empty($state['interactable']) || !empty($state['picker_open']))) {
+                    $this->openTaskEffortMenu($responseId, $recover, min($deadline, $this->modelPreparationDeadline($responseId)),
+                        owner: $owner, hydratedDocument: $document);
+                    return;
+                }
+                Timer::add(min(0.75, $deadline - $now), fn() => $this->waitForEnabledTaskEffortControl(
+                    $responseId, $recover, $deadline, $owner, $document), null, false);
+            }, min(12.0, max(0.1, $deadline - microtime(true))));
     }
 
     /** Report what the last bounded read established about the initial model control. */
@@ -5539,7 +5604,8 @@ JS;
             ($error['message'] ?? '') === 'BROWSER_CDP_TIMEOUT' => 'CDP_TIMEOUT',
             $error !== null => 'CDP_ERROR',
             in_array($code, ['CHATGPT_MODEL_DIALOG_BLOCKING','CHATGPT_EDITOR_FORM_MISSING','CHATGPT_EDITOR_AMBIGUOUS','CHATGPT_MODEL_CONTROL_INVALID',
-                'CHATGPT_MODEL_CONTROL_DISABLED','CHATGPT_MODEL_CONTROL_NOT_INTERACTIVE','CHATGPT_MODEL_FOCUS_UNCONFIRMED'], true) => $code,
+                'CHATGPT_MODEL_CONTROL_DISABLED','CHATGPT_MODEL_CONTROL_NOT_INTERACTIVE','CHATGPT_MODEL_FOCUS_UNCONFIRMED',
+                'CHATGPT_MODEL_DOCUMENT_CHANGED','CHATGPT_MODEL_CONTROL_BUSY'], true) => $code,
             !empty($focused['ok']) || !empty($focused['picker_open']) => 'PREPARATION_DEADLINE',
             default => 'FOCUS_NOT_CONFIRMED',
         };
@@ -5549,44 +5615,58 @@ JS;
             'control_count'=>(int) ($focused['count'] ?? -1), 'modal_count'=>(int) ($focused['modal_count'] ?? -1),
             'expanded'=>($focused['expanded'] ?? null) === true, 'picker_open'=>($focused['picker_open'] ?? null) === true,
             'document_focused'=>($focused['document_focused'] ?? null) === true]);
-        $message = $reason === 'CHATGPT_MODEL_DIALOG_BLOCKING'
-            ? 'A ChatGPT dialog is blocking the model controls.'
-            : 'The ChatGPT model control did not become ready before the preparation deadline.';
+        $message = match ($reason) {
+            'CHATGPT_MODEL_DIALOG_BLOCKING' => 'A ChatGPT dialog is blocking the model controls.',
+            'CHATGPT_MODEL_DOCUMENT_CHANGED' => 'The ChatGPT task page changed during model preparation.',
+            'CHATGPT_MODEL_CONTROL_BUSY' => 'The ChatGPT task page began generating during model preparation.',
+            default => 'The ChatGPT model control did not become ready before the preparation deadline.',
+        };
         $this->failModelSelection($responseId, 'CHATGPT_MODEL_CONTROL_UNAVAILABLE', $message . ' [focus=' . $reason . ']', $recover);
     }
 
     /** Read initial capabilities; reopen only after independently observing a closed picker. */
-    private function waitTaskEffortSlider(string $responseId, bool $recover, float $deadline, int $reopenAttempts, array $owner): void
+    private function waitTaskEffortSlider(string $responseId, bool $recover, float $deadline, int $reopenAttempts,
+        array $owner, ?array $hydratedDocument = null): void
     {
         if ($this->modelReadbackOwner($responseId) !== $owner) return;
         $remaining = $deadline - microtime(true);
         if ($remaining <= 0.0) {
+            if ($hydratedDocument !== null && !$this->ownsUnsentTaskDocument($responseId, $owner)) return;
             $this->failModelSelection($responseId, 'CHATGPT_MODEL_CONTROL_UNAVAILABLE', 'ChatGPT 推理档位滑块没有进入可验证状态。', $recover);
             return;
         }
-        $this->evaluateModelSelection($responseId, WebModelPage::effortSliderExpression(),
-            function ($error, $slider) use ($responseId, $recover, $deadline, $reopenAttempts, $owner): void {
+        $this->evaluateModelSelection($responseId, WebModelPage::effortSliderExpression($hydratedDocument),
+            function ($error, $slider) use ($responseId, $recover, $deadline, $reopenAttempts, $owner, $hydratedDocument): void {
                 if ($this->modelReadbackOwner($responseId) !== $owner) return;
+                if ($error === null && $hydratedDocument !== null && is_array($slider) && in_array($slider['code'] ?? null,
+                    ['CHATGPT_MODEL_DOCUMENT_CHANGED', 'CHATGPT_MODEL_CONTROL_BUSY'], true)) {
+                    if ($this->ownsUnsentTaskDocument($responseId, $owner)) {
+                        $this->failInitialEffortControl($responseId, $recover, $owner, $error, $slider);
+                    }
+                    return;
+                }
                 if ($error === null && is_array($slider) && !empty($slider['ok']) && microtime(true) < $deadline) {
+                    if ($hydratedDocument !== null && !$this->ownsUnsentTaskDocument($responseId, $owner)) return;
                     $this->applyTaskModelCapabilities($responseId, ChatGptTransport::modelCapabilities($slider), $recover, $slider);
                     return;
                 }
                 if (microtime(true) < $deadline) {
                     $this->evaluateModelSelection($responseId, WebModelPage::modelControlStateExpression(),
-                        function ($stateError, $state) use ($responseId, $recover, $deadline, $reopenAttempts, $owner): void {
+                        function ($stateError, $state) use ($responseId, $recover, $deadline, $reopenAttempts, $owner, $hydratedDocument): void {
                             if ($this->modelReadbackOwner($responseId) !== $owner) return;
                             $closed = $stateError === null && is_array($state)
                                 && ($state['effort_menu_expanded'] ?? null) === false;
                             if ($closed && $reopenAttempts < 2 && microtime(true) < $deadline) {
                                 Timer::add(0.08, fn() => $this->openTaskEffortMenu(
-                                    $responseId, $recover, $deadline, $reopenAttempts + 1, $owner), null, false);
+                                    $responseId, $recover, $deadline, $reopenAttempts + 1, $owner, hydratedDocument: $hydratedDocument), null, false);
                                 return;
                             }
                             Timer::add(0.08, fn() => $this->waitTaskEffortSlider(
-                                $responseId, $recover, $deadline, $reopenAttempts, $owner), null, false);
+                                $responseId, $recover, $deadline, $reopenAttempts, $owner, $hydratedDocument), null, false);
                         }, min(10.0, max(0.1, $deadline - microtime(true))));
                     return;
                 }
+                if ($hydratedDocument !== null && !$this->ownsUnsentTaskDocument($responseId, $owner)) return;
                 $this->failModelSelection($responseId, 'CHATGPT_MODEL_CONTROL_UNAVAILABLE', 'ChatGPT 推理档位滑块没有进入可验证状态。', $recover);
             }, min(10.0, $remaining));
     }
@@ -8142,19 +8222,7 @@ JS;
         $withConnector = !empty($turn['tool_capable']) && empty($turn['retained_connector']);
         $this->evaluateTask($responseId, WebModelPage::preparedSendDraftExpression((string) $turn['prompt'], $withConnector),
             function ($error, $draft) use ($responseId, $deadline, $owner, $document, $onReady): void {
-                if ($this->modelReadbackOwner($responseId) !== $owner) return;
-                try {
-                    ['job'=>$job, 'turn'=>$ledgerTurn, 'surface'=>$surface] = TaskLedger::pollExecution($responseId);
-                } catch (GatewayError $failure) {
-                    $this->taskFailTurn($responseId, $failure->errorCode, $failure->getMessage());
-                    return;
-                }
-                if ($job['status'] !== 'running' || $ledgerTurn['status'] !== 'queued' || !empty($ledgerTurn['error_code'])
-                    || $ledgerTurn['response_id'] !== $responseId || $job['generation_id'] !== $ledgerTurn['generation_id']
-                    || $job['submit_intent_at'] !== null || $job['accepted_at'] !== null || $ledgerTurn['submit_intent_at'] !== null
-                    || $surface['id'] !== $owner['surface_id'] || $surface['session_id'] !== $owner['session_id']
-                    || $surface['owner_incarnation'] !== $owner['owner_incarnation'] || $surface['document_nonce'] !== $owner['document_nonce']
-                    || (int) $surface['fencing_version'] !== (int) $owner['fencing_version']) return;
+                if (!$this->ownsUnsentTaskDocument($responseId, $owner)) return;
                 $observedDocument = (string) ($draft['document_id'] ?? '');
                 $sameDraft = $error === null && !empty($draft['matched']) && $observedDocument !== ''
                     && ($document === null || $document === $observedDocument)
@@ -8262,6 +8330,26 @@ JS;
             'logical_response_id','transport_transaction_id','transport_stage_sent','transport_stage_acked',
             'generation_id','continuation_marker','continuation_pending','continuation_sending',
         ]));
+    }
+
+    /** Recheck durable ownership and absence of submission before resuming delayed model or Send preparation. */
+    private function ownsUnsentTaskDocument(string $responseId, array $owner): bool
+    {
+        if ($this->modelReadbackOwner($responseId) !== $owner) return false;
+        try {
+            ['job'=>$job, 'turn'=>$turn, 'surface'=>$surface] = TaskLedger::pollExecution($responseId);
+        } catch (GatewayError $failure) {
+            $this->taskFailTurn($responseId, $failure->errorCode, $failure->getMessage());
+            return false;
+        }
+        return $job['status'] === 'running' && $turn['status'] === 'queued' && empty($turn['error_code'])
+            && $turn['response_id'] === $responseId && $job['generation_id'] === $turn['generation_id']
+            && $job['generation_id'] === ($owner['generation_id'] ?? $turn['generation_id'])
+            && $job['submit_intent_at'] === null && $job['accepted_at'] === null && $turn['submit_intent_at'] === null
+            && $surface['id'] === $owner['surface_id'] && $surface['session_id'] === $owner['session_id']
+            && $surface['target_id'] === $owner['target_id'] && $surface['owner_incarnation'] === $owner['owner_incarnation']
+            && $surface['document_nonce'] === $owner['document_nonce']
+            && (int) $surface['fencing_version'] === (int) $owner['fencing_version'];
     }
 
     /**

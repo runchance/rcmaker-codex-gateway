@@ -15,15 +15,32 @@ final class TaskMaintenance
 
     private const INACTIVE_SECONDS = 3 * 86400;
 
-    /** SQL aliases are internal constants. In-flight work, not a task's display category, protects its records. */
-    private const WORKING = "EXISTS(SELECT 1 FROM gateway_response_jobs j WHERE j.task_id=t.id AND j.status IN ('queued','running'))
+    /** Metadata for response, turn and tool work, including dependencies on a different task. */
+    private const ACTIVE_OPERATIONS = "EXISTS(SELECT 1 FROM gateway_response_jobs j WHERE j.task_id=t.id AND j.status IN ('queued','running'))
         OR EXISTS(SELECT 1 FROM gateway_task_turns u WHERE u.task_id=t.id AND u.status IN ('queued','submit_intent','submitted','running'))
         OR EXISTS(SELECT 1 FROM gateway_tool_invocations i WHERE i.task_id=t.id AND i.status IN ('registered','delivered'))
-        OR EXISTS(SELECT 1 FROM gateway_mcp_bindings b WHERE b.task_id=t.id AND b.status IN ('awaiting_start','running') AND b.expires_at>strftime('%s','now'))
         OR EXISTS(SELECT 1 FROM gateway_response_jobs other WHERE other.task_id<>t.id AND other.status IN ('queued','running')
             AND (other.previous_response_id IN (SELECT id FROM gateway_response_jobs WHERE task_id=t.id)
             OR other.rolling_source_response_id IN (SELECT id FROM gateway_response_jobs WHERE task_id=t.id)
             OR other.continuation_source_response_id IN (SELECT id FROM gateway_response_jobs WHERE task_id=t.id)))";
+
+    private const UNEXPIRED_BINDINGS = "SELECT 1 FROM gateway_mcp_bindings b
+        WHERE b.task_id=t.id AND b.status IN ('awaiting_start','running') AND b.expires_at>strftime('%s','now')";
+
+    /** An exactly identified terminal setup without any send, host execution or tool receipt. */
+    private const UNSENT_FAILED_BINDING = "SELECT 1 FROM gateway_task_turns u JOIN gateway_response_jobs j ON j.id=u.response_id
+        WHERE u.id=b.turn_id AND u.task_id=b.task_id AND j.task_id=b.task_id AND j.durable_turn_id=u.id
+            AND j.id=b.current_response_id AND j.mcp_binding_id=b.id
+            AND u.status='failed' AND j.status='failed' AND b.status='awaiting_start'
+            AND b.sent_at IS NULL AND b.started_at IS NULL AND b.activity_revision=0
+            AND u.submit_intent_at IS NULL AND u.submitted_at IS NULL AND u.committed_at IS NULL
+            AND j.submit_intent_at IS NULL AND j.accepted_at IS NULL AND j.output_started=0
+            AND j.transport_stage_sent=0 AND j.transport_stage_acked=0
+            AND NOT EXISTS(SELECT 1 FROM gateway_tool_invocations i WHERE i.turn_id=u.id)
+            AND NOT EXISTS(SELECT 1 FROM gateway_mcp_activities a WHERE a.binding_id=b.id)";
+
+    /** Task deletion and file cleanup keep the existing capability-retention predicate. */
+    private const WORKING = self::ACTIVE_OPERATIONS . ' OR EXISTS(' . self::UNEXPIRED_BINDINGS . ')';
 
     /** Metadata-only checks use the existing (task_id,created_at) response index, never historical payloads. */
     private const INACTIVE = "t.created_at<=:inactive_before
@@ -49,15 +66,19 @@ final class TaskMaintenance
      * Keep optional legacy attachment scans out of periods with live task or tool work.
      * Includes legacy responses without a durable task, then the task retention activity
      * definition for in-flight native work and approvals between response rounds.
+     * @param bool $forWalReclamation Ignore proven unsent failed bindings only when releasing checkpointed WAL space.
      * @return bool Whether any task currently requires the storage worker to prioritize it.
      */
-    public static function hasActiveWork(): bool
+    public static function hasActiveWork(bool $forWalReclamation = false): bool
     {
         $response = SDB(null, 'medoo', 'sqlite')->table('gateway_response_jobs')
             ->where('status', 'IN', ['queued','running'])->find('id');
         if ($response === false) throw new GatewayError('storage_unavailable', 'Response activity could not be read.', 503);
         if (is_array($response)) return true;
-        return DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE (' . self::WORKING . ') LIMIT 1')
+        $working = $forWalReclamation
+            ? self::ACTIVE_OPERATIONS . ' OR EXISTS(' . self::UNEXPIRED_BINDINGS . ' AND NOT EXISTS(' . self::UNSENT_FAILED_BINDING . '))'
+            : self::WORKING;
+        return DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE (' . $working . ') LIMIT 1')
             ->fetchAll(\PDO::FETCH_COLUMN) !== [];
     }
 
@@ -72,7 +93,7 @@ final class TaskMaintenance
             EXISTS(SELECT 1 FROM gateway_browser_commands WHERE status IN ('queued','running'))
             OR EXISTS(SELECT 1 FROM gateway_browser_surfaces WHERE status IN ('attaching','busy'))
             OR EXISTS(SELECT 1 FROM gateway_network_tests WHERE status IN ('queued','running'))")->fetchAll(\PDO::FETCH_COLUMN);
-        if ((int) $pending[0] !== 0 || self::hasActiveWork()) return;
+        if ((int) $pending[0] !== 0 || self::hasActiveWork(forWalReclamation: true)) return;
         // The activity queries run outside the guard. A new admission either has the shared
         // lock or has committed, which changes the checkpoint's connection-local data version.
         self::tryReclamation(static fn(): bool => Schema::truncateCheckpointedWal($dataVersion));
