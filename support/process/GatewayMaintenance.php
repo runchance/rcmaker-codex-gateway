@@ -15,6 +15,7 @@ final class GatewayMaintenance
 {
     private const WAL_RECLAIM_BYTES = 64 * 1024 * 1024;
     private const WAL_RECLAIM_INTERVAL_SECONDS = 15;
+    private const WAL_RECLAIM_TAIL_FRAMES = 64;
 
     private bool $compressionChecked = false;
     private float $nextWalReclaimAt = 0;
@@ -76,14 +77,15 @@ final class GatewayMaintenance
         }
         // Write-back continues during active work without an admission lock.
         $checkpoint = Schema::checkpointWal($observeWrites);
-        if ($checkpoint['busy'] !== 0 || $checkpoint['frames'] < 0
-            || $checkpoint['frames'] !== $checkpoint['checkpointed']) return;
+        if ($checkpoint['busy'] !== 0 || $checkpoint['frames'] < 0) return;
+        $fullyCheckpointed = $checkpoint['frames'] === $checkpoint['checkpointed'];
         try {
-            if ($checkpoint['data_version'] !== null) {
-                TaskMaintenance::reclaimCheckpointedWal($checkpoint['data_version']);
+            if ($checkpoint['data_version'] !== null && ($fullyCheckpointed
+                || $checkpoint['frames'] - $checkpoint['checkpointed'] <= self::WAL_RECLAIM_TAIL_FRAMES)) {
+                TaskMaintenance::reclaimCheckpointedWal($checkpoint['data_version'], $checkpoint);
             }
         } finally {
-            Schema::reclaimFreePages();
+            if ($fullyCheckpointed) Schema::reclaimFreePages();
         }
     }
 }

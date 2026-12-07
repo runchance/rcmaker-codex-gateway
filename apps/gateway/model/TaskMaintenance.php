@@ -54,12 +54,15 @@ final class TaskMaintenance
         AND pending.status IN ('pending','waiting_surface','deleting_rows')
         AND owner.status IN ('queued','deleting','waiting_idle','compacting'))";
 
-    /** @return bool True for any live response, tool delivery, approval wait or retained Web generation. */
+    /**
+     * Read task activity and exhaust the result so status polling releases its WAL snapshot.
+     * @param string $taskId Durable task identity.
+     * @return bool True for live responses, tool delivery, approval waits or retained Web generations.
+     */
     public static function isWorking(string $taskId): bool
     {
-        $row = DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE t.id=:task AND (' . self::WORKING . ') LIMIT 1',
-            [':task'=>$taskId])->fetchColumn();
-        return $row !== false;
+        return DB('medoo', 'sqlite')->query('SELECT 1 FROM gateway_tasks t WHERE t.id=:task AND (' . self::WORKING . ') LIMIT 1',
+            [':task'=>$taskId])->fetchAll(\PDO::FETCH_COLUMN) !== [];
     }
 
     /**
@@ -84,27 +87,32 @@ final class TaskMaintenance
 
     /**
      * Attempt physical WAL reclamation only between task, browser and network operations.
-     * @param int $dataVersion Maintenance connection's version from before the completed checkpoint.
+     * @param int $dataVersion Maintenance connection's version from before the automatic checkpoint.
+     * @param array|null $checkpoint Progress evidence permitting a bounded final write-back.
      */
-    public static function reclaimCheckpointedWal(int $dataVersion): void
+    public static function reclaimCheckpointedWal(int $dataVersion, ?array $checkpoint = null): void
     {
+        $activityVersion = $checkpoint === null ? $dataVersion : Schema::dataVersion();
         // Native capacity can stay reserved between rounds. Check live operations instead.
         $pending = DB('medoo', 'sqlite')->query("SELECT
             EXISTS(SELECT 1 FROM gateway_browser_commands WHERE status IN ('queued','running'))
             OR EXISTS(SELECT 1 FROM gateway_browser_surfaces WHERE status IN ('attaching','busy'))
             OR EXISTS(SELECT 1 FROM gateway_network_tests WHERE status IN ('queued','running'))")->fetchAll(\PDO::FETCH_COLUMN);
         if ((int) $pending[0] !== 0 || self::hasActiveWork(forWalReclamation: true)) return;
-        // The activity queries run outside the guard. A new admission either has the shared
-        // lock or has committed, which changes the checkpoint's connection-local data version.
-        self::tryReclamation(static fn(): bool => Schema::truncateCheckpointedWal($dataVersion));
+        // A new admission either has the shared lock or invalidates this activity observation.
+        self::tryReclamation(static fn(): bool => Schema::truncateCheckpointedWal($activityVersion, $checkpoint));
     }
 
-    /** @return bool True when an explicit deletion already owns this idle task's records. */
+    /**
+     * Read cleanup ownership without retaining a result cursor between calls.
+     * @param string $taskId Durable task identity.
+     * @return bool True when explicit deletion owns the idle task's records.
+     */
     public static function isPending(string $taskId): bool
     {
         return DB('medoo', 'sqlite')->query("SELECT 1 FROM gateway_task_cleanup_items i JOIN gateway_task_cleanup c ON c.id=i.cleanup_id
             WHERE i.task_id=:task AND i.status IN ('pending','waiting_surface','deleting_rows')
-            AND c.status IN ('queued','deleting','waiting_idle','compacting') LIMIT 1", [':task'=>$taskId])->fetchColumn() !== false;
+            AND c.status IN ('queued','deleting','waiting_idle','compacting') LIMIT 1", [':task'=>$taskId])->fetchAll(\PDO::FETCH_COLUMN) !== [];
     }
 
     /**

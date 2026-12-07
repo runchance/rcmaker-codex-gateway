@@ -14,6 +14,10 @@ final class Schema
     private const WRITER_WAIT_MILLISECONDS = 5000;
     private const WRITER_LOCK_ATTEMPTS = 3;
     private const RECYCLED_WAL_BYTES = 16777216;
+    /** A final idle checkpoint can catch up a few status commits without holding admission for large I/O. */
+    private const WAL_IDLE_TAIL_BYTES = 256 * 1024;
+    private const WAL_HEADER_BYTES = 32;
+    private const WAL_FRAME_HEADER_BYTES = 24;
     private const RECLAIM_PAGES_PER_TICK = 1024;
 
     /** @return array<int,string> Immutable migration SQL; hashes cover logical SQL, not package bytes. */
@@ -746,32 +750,81 @@ final class Schema
      * PASSIVE never waits for active readers/writers or forces their snapshots to end.
      * A busy or partial result is normal and is retried by the next maintenance tick.
      * Disk I/O can still take time, so never call this from an API/browser transaction.
-     * @param bool $observeWrites Capture the connection's data version before an idle reclamation attempt.
-     * @return array{busy:int,frames:int,checkpointed:int,data_version:?int} Checkpoint progress and optional write fence.
+     * @param bool $observeWrites Capture the data version and WAL generation before attempting idle reclamation.
+     * @return array{busy:int,frames:int,checkpointed:int,data_version:?int,wal_header:?string} Checkpoint progress and optional write fence.
      * @throws \Throwable On initialization or storage failure; committed WAL remains authoritative.
      */
     public static function checkpointWal(bool $observeWrites = false): array
     {
         self::initialize();
         $db = DB('medoo', 'sqlite');
-        $version = $observeWrites ? (int) $db->query('PRAGMA data_version')->fetchAll(\PDO::FETCH_COLUMN)[0] : null;
+        $version = $observeWrites ? self::dataVersion() : null;
+        $file = $observeWrites ? self::walFileHeader() : null;
         $rows = $db->query('PRAGMA wal_checkpoint(PASSIVE)')->fetchAll(\PDO::FETCH_NUM);
         if (!isset($rows[0]) || count($rows[0]) !== 3) {
             throw new GatewayError('STORAGE_UNAVAILABLE', '本地数据库不可用，请检查磁盘空间、写入权限或文件占用。', 503);
         }
         return ['busy' => (int) $rows[0][0], 'frames' => (int) $rows[0][1], 'checkpointed' => (int) $rows[0][2],
-            'data_version' => $version];
+            'data_version' => $version, 'wal_header' => $file['header'] ?? null];
     }
 
-    /** Reclaim a fully checkpointed WAL under the maintenance admission guard and its zero busy timeout. */
-    public static function truncateCheckpointedWal(int $dataVersion): bool
+    /** Return SQLite's connection-local fence for commits made by other connections. */
+    public static function dataVersion(): int
     {
-        $db = DB('medoo', 'sqlite');
-        if ((int) $db->query('PRAGMA data_version')->fetchAll(\PDO::FETCH_COLUMN)[0] !== $dataVersion) return false;
+        return (int) DB('medoo', 'sqlite')->query('PRAGMA data_version')->fetchAll(\PDO::FETCH_COLUMN)[0];
+    }
+
+    /**
+     * Reclaim a WAL under the maintenance admission guard and its zero busy timeout.
+     * @param int $activityVersion Connection-local fence from before checking for active work.
+     * @param array|null $checkpoint PASSIVE counters and header for an optional, bounded final write-back.
+     * @return bool Whether SQLite acquired its locks and truncated the WAL.
+     */
+    public static function truncateCheckpointedWal(int $activityVersion, ?array $checkpoint = null): bool
+    {
+        if (self::dataVersion() !== $activityVersion) return false;
+        if ($checkpoint !== null) {
+            $noLaterCommit = $checkpoint['data_version'] === $activityVersion;
+            if ((!$noLaterCommit || $checkpoint['checkpointed'] !== $checkpoint['frames'])
+                && (!self::hasBoundedWalTail($checkpoint, $noLaterCommit) || self::dataVersion() !== $activityVersion)) return false;
+        }
         // SQLite acquires the writer and WAL reader locks itself. A competing connection simply
         // defers the reset to another tick. Only the SQLite engine may truncate the file.
-        $rows = $db->query('PRAGMA wal_checkpoint(TRUNCATE)')->fetchAll(\PDO::FETCH_NUM);
+        $rows = DB('medoo', 'sqlite')->query('PRAGMA wal_checkpoint(TRUNCATE)')->fetchAll(\PDO::FETCH_NUM);
         return isset($rows[0]) && array_map('intval', $rows[0]) === [0, 0, 0];
+    }
+
+    /** Bound the remaining checkpoint I/O using the size of the same physical WAL generation. */
+    private static function hasBoundedWalTail(array $checkpoint, bool $noLaterCommit): bool
+    {
+        $previous = $checkpoint['wal_header'] ?? null;
+        if ($previous === null || $checkpoint['busy'] !== 0 || $checkpoint['checkpointed'] < 0
+            || $checkpoint['checkpointed'] > $checkpoint['frames']) return false;
+        $file = self::walFileHeader();
+        if ($file === null || $file['header'] !== $previous) return false;
+        $frameBytes = $file['page_size'] + self::WAL_FRAME_HEADER_BYTES;
+        // SQLite's frame count excludes recycled file capacity. Use the physical length as a
+        // conservative upper bound only when another commit may have added frames since PASSIVE.
+        $frameArea = $noLaterCommit ? $checkpoint['frames'] * $frameBytes : $file['bytes'] - self::WAL_HEADER_BYTES;
+        $tail = $frameArea - $checkpoint['checkpointed'] * $frameBytes;
+        return $tail >= 0 && $tail <= self::WAL_IDLE_TAIL_BYTES;
+    }
+
+    /** Read SQLite's fixed WAL file header and length from the same handle. */
+    private static function walFileHeader(): ?array
+    {
+        $file = @fopen((string) Config::get('gateway', 'database_file') . '-wal', 'rb');
+        if ($file === false) return null;
+        try {
+            $header = @fread($file, self::WAL_HEADER_BYTES);
+            $stat = @fstat($file);
+            if (!is_string($header) || strlen($header) !== self::WAL_HEADER_BYTES || !is_array($stat)) return null;
+            $values = unpack('Nmagic/Nformat/Npage_size', $header);
+            $pageSize = (int) $values['page_size'];
+            if (!in_array($values['magic'], [0x377f0682, 0x377f0683], true) || $values['format'] !== 3007000
+                || $pageSize < 512 || $pageSize > 65536 || ($pageSize & ($pageSize - 1)) !== 0) return null;
+            return ['header'=>bin2hex($header), 'bytes'=>(int)$stat['size'], 'page_size'=>$pageSize];
+        } finally { fclose($file); }
     }
 
     /**
