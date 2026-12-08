@@ -823,6 +823,12 @@ final class ContextHistory
                 if (isset($pending['steering_live_send'])) $spec['steering_live_send'] = $pending['steering_live_send'];
                 $spec['tool_context_updates'] = $contextUpdates;
                 $round['messages'] = array_merge($round['messages'], (array) ($contextUpdates['messages'] ?? []), $steering);
+                if ($steering !== []) {
+                    // Keep the source's published batch and newly identified revisions available
+                    // independently of the client's representation of older history.
+                    $spec['receipt_steering_suffix'] = ['source_response_id'=>$prior['id'], 'messages'=>$round['messages'],
+                        'system'=>(array)($contextUpdates['system'] ?? [])];
+                }
                 $transport = json_decode((string) ($prior['transport_context_json'] ?? $prior['context_json']), true, 128, JSON_THROW_ON_ERROR);
                 $transport['messages'] = array_merge($transport['messages'], $round['messages']);
                 $transport['system'] = array_merge((array) ($transport['system'] ?? []), (array) ($contextUpdates['system'] ?? []));

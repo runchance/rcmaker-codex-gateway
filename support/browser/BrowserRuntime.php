@@ -4549,7 +4549,8 @@ JS;
         $expression = WebModelPage::userStopExpression((string) $surface['url'], $witnesses,
             (array) $source['baseline_users'], !$liveSend && !$clicked, true, self::acceptedInitialUser($source, $surface),
             $owner['web_chat']['mode'] ?? 'temporary', $verifiedSavedChat, !$liveSend, $initialBinding,
-            self::acceptedTemporaryStopSource($source, $surface, $owner['web_chat']['mode'] ?? 'temporary'));
+            self::acceptedTemporaryStopSource($source, $surface, $owner['web_chat']['mode'] ?? 'temporary'),
+            allowLaterWebTurns: true);
         $this->evaluateTaskSession($sessionId, $expression,
             function ($error, $state) use ($responseId, $commandId, $sessionId, $deadline, $clicked, $idleSince, $surface, $initialBinding, $liveSend, $prepareWhileBusy): void {
                 if (!$this->steeringSessionOwns($responseId, $sessionId)) {
@@ -4587,7 +4588,7 @@ JS;
                     }
                     $clicked = $clicked || !empty($state['stopped']);
                     $bindingReady = $initialBinding === '' || !empty($this->taskSessions[$sessionId]['web_chat']['conversation_id']);
-                    if ($prepareWhileBusy && $bindingReady && !empty($state['editor_ready'])
+                    if ($prepareWhileBusy && $bindingReady && empty($state['later_web_turn']) && !empty($state['editor_ready'])
                         && !empty($state['generation_running'])) {
                         $this->startTaskTurn($responseId, $commandId, $sessionId, false);
                         return;
@@ -11388,7 +11389,8 @@ JS;
             (array)$physical['baseline_users'], !$state['clicked'], true, self::acceptedInitialUser($physical, $ledger['surface']),
             $turn['web_chat']['mode'] ?? 'temporary', $verifiedSavedChat, true,
             self::submittedChatBindingMarker($physical, $ledger['surface'], $turn['web_chat']['mode'] ?? 'temporary'),
-            self::acceptedTemporaryStopSource($physical, $ledger['surface'], $turn['web_chat']['mode'] ?? 'temporary')),
+            self::acceptedTemporaryStopSource($physical, $ledger['surface'], $turn['web_chat']['mode'] ?? 'temporary'),
+            allowLaterWebTurns: true),
             function ($error, $snapshot) use ($responseId, $ledger): void {
                 $turn = $this->chatGptTurns[$responseId] ?? null;
                 if (!is_array($turn)) return;
@@ -12291,7 +12293,7 @@ JS;
         $logicalResponseId = (string)($turn['logical_response_id'] ?? $responseId);
         $failureKey = hash('sha256', (string)$descriptor['failure_id'].'|'.(string)$descriptor['fingerprint']);
         try {
-            $job = ResponseJob::execution($logicalResponseId);
+            $job = ResponseJob::pollState($logicalResponseId);
             if ($job['operation_kind'] !== 'response') return false;
             $reservation = TaskLedger::reserveTaskNetworkRetry($logicalResponseId,
                 (string)$turn['owner_incarnation'], (int)$turn['fencing_version'],

@@ -14,6 +14,7 @@ final class TaskLedger
     public const MAX_SURFACES = 5;
     private const ACTIVE_TURNS = ['queued', 'submit_intent', 'submitted', 'running'];
     private const CLIENT_TRANSPORT_EVENT_LIMIT = 256;
+    private const NETWORK_CONNECTOR_START_GRACE_SECONDS = 60;
 
     /**
      * List owned turns for explicit-stop observation, including a host timeout after a missed stop.
@@ -2903,12 +2904,13 @@ final class TaskLedger
         return Schema::transaction(function () use ($responseId, $incarnation, $fence, $documentNonce, $failureKey,
             $nativeControlAvailable, $preferSamePage, $regularRecovery, $expectedActivityRevision): array {
             $db = SDB(null, 'medoo', 'sqlite');
-            [$job, $turn, $surface] = self::executionRowsUnlocked($responseId);
+            ['job'=>$job, 'turn'=>$turn, 'surface'=>$surface] = self::pollExecution($responseId);
             self::assertFence($surface, $incarnation, $fence);
-            $task = $db->table('gateway_tasks')->where('id', $job['task_id'])->find();
-            $epoch = $db->table('gateway_task_epochs')->where('id', $job['epoch_id'])->find();
+            $task = $db->table('gateway_tasks')->where('id', $job['task_id'])->find('status,current_epoch_id');
+            $epoch = $db->table('gateway_task_epochs')->where('id', $job['epoch_id'])->find('status,task_id');
             $binding = empty($job['mcp_binding_id']) ? null
-                : $db->table('gateway_mcp_bindings')->where('id', $job['mcp_binding_id'])->find();
+                : $db->table('gateway_mcp_bindings')->where('id', $job['mcp_binding_id'])->find(
+                    'id,status,task_id,turn_id,current_response_id,sent_at,started_at,revoked_at,expires_at,activity_revision,final_answer');
             $regularAction = (string)($regularRecovery['action'] ?? '');
             $expiredIdle = $regularAction === 'expired_idle';
             $expiredIdleState = $expiredIdle ? self::regularStreamRecoveryState($responseId) : [];
@@ -2917,6 +2919,11 @@ final class TaskLedger
                 && ($expiredIdleState['failure_key'] ?? '') === $failureKey;
             $stoppedBeforeStart = in_array($regularAction, ['stopped_thinking', 'rate_limit'], true)
                 && is_array($binding) && $binding['status'] === 'awaiting_start' && !empty($binding['sent_at']);
+            $acceptedConnector = $regularAction === '' && !$preferSamePage && is_array($binding)
+                && $binding['sent_at'] !== null && $binding['revoked_at'] === null && (int)$binding['expires_at'] >= time()
+                && $job['accepted_at'] !== null && $job['submitted_document_nonce'] === $documentNonce;
+            $connectorStarting = $acceptedConnector && $binding['status'] === 'awaiting_start' && $binding['started_at'] === null;
+            $connectorFinished = $acceptedConnector && $binding['status'] === 'completed' && (string)$binding['final_answer'] !== '';
             if (!self::ownsCurrentGeneration($job, $turn) || $job['status'] !== 'running'
                 || $job['operation_kind'] !== 'response' || !in_array($turn['status'], ['submitted','running'], true)
                 || ($expiredIdle
@@ -2929,18 +2936,27 @@ final class TaskLedger
                 || (int)$turn['fencing_version'] !== $fence
                 || !is_array($task) || $task['status'] !== 'active' || $task['current_epoch_id'] !== $job['epoch_id']
                 || !is_array($epoch) || $epoch['status'] !== 'active' || $epoch['task_id'] !== $job['task_id']
-                || (!empty($job['mcp_binding_id']) && (!is_array($binding) || ($binding['status'] !== 'running' && !$stoppedBeforeStart)
+                || (!empty($job['mcp_binding_id']) && (!is_array($binding)
+                    || ($binding['status'] !== 'running' && !$stoppedBeforeStart && !$connectorStarting && !$connectorFinished)
                     || $binding['current_response_id'] !== $responseId || $binding['task_id'] !== $job['task_id']
                     || $binding['turn_id'] !== $turn['id']))) {
                 throw new GatewayError('task_network_retry_unavailable', '网页重试的当前回合或页面所有权已变化。', 409);
             }
             $idle = ['retry'=>false,'waiting'=>false,'exhausted'=>false,'attempt'=>0];
-            if (($regularRecovery !== null || $preferSamePage) && self::recoveryHumanUpdatePendingUnlocked($job, $turn)) {
+            if (($regularRecovery !== null || $preferSamePage || $acceptedConnector)
+                && self::recoveryHumanUpdatePendingUnlocked($job, $turn)) {
                 return array_replace($idle, ['waiting'=>true]);
             }
             if ($expectedActivityRevision !== null && (int)($binding['activity_revision'] ?? -1) !== $expectedActivityRevision) {
                 return array_replace($idle, ['waiting'=>true]);
             }
+            if ($connectorFinished || ($acceptedConnector
+                && self::observeNetworkConnectorStartUnlocked($job, $turn, $surface, $binding, $connectorStarting))) {
+                return array_replace($idle, ['waiting'=>true]);
+            }
+            // Only the recovery path needs archived payloads. Pending observations use job metadata.
+            $job = $db->table('gateway_response_jobs_read')->where('id', $responseId)->find();
+            if (!is_array($job)) throw new GatewayError('storage_unavailable', '网页重试状态暂不可读取。', 503);
             if (($regularRecovery['action'] ?? '') === 'refresh_observed' && is_array($binding)) {
                 // Observing the exact answer after a reload sends no message and rotates no
                 // capability. Do not wait for the MCP activity that the recovered answer may
@@ -3059,6 +3075,32 @@ final class TaskLedger
                     'document_nonce'=>$documentNonce,'operation_kind'=>'response']);
             return array_replace($idle, ['retry'=>true,'attempt'=>$attempts+1]);
         });
+    }
+
+    /** An accepted page can still start its connector after its client stream displays an error. */
+    private static function observeNetworkConnectorStartUnlocked(array $job, array $turn, array $surface,
+        array $binding, bool $connectorStarting): bool
+    {
+        $db = SDB(null, 'medoo', 'sqlite');
+        $event = $db->table('gateway_task_events')->where('task_id', $job['task_id'])
+            ->where('turn_id', $turn['id'])->where('response_id', $job['id'])
+            ->where('event_type', 'page_network_connector_wait')->order([['id','DESC']])->limit(1)->find('created_at,data_json');
+        if ($event === false) throw new GatewayError('storage_unavailable', '网页重试状态暂不可读取。', 503);
+        $proof = is_array($event) ? json_decode($event['data_json'], true, 32, JSON_THROW_ON_ERROR) : [];
+        if (($proof['generation_id'] ?? '') !== $job['generation_id'] || ($proof['document_nonce'] ?? '') !== $surface['document_nonce']) {
+            if (!$connectorStarting) return false;
+            self::eventUnlocked($job['task_id'], $turn['id'], $job['id'], $surface['id'], 'page_network_connector_wait',
+                ['generation_id'=>$job['generation_id'], 'document_nonce'=>$surface['document_nonce']]);
+            return true;
+        }
+        // The same grace covers a late start on the original page. A remounted error
+        // button must not click Retry while that connector begins serving the turn.
+        if (time() - (int)$event['created_at'] < self::NETWORK_CONNECTOR_START_GRACE_SECONDS) return true;
+        if (!$connectorStarting) return false;
+        $active = $db->table('gateway_mcp_activities')->where('binding_id', $binding['id'])->where('status', 'active')->count();
+        if (!is_numeric($active)) throw new GatewayError('storage_unavailable', '网页重试的 MCP 活动状态暂不可读取。', 503);
+        if ((int)$active > 0) return true;
+        throw new GatewayError('CHATGPT_NETWORK_CONNECTOR_NOT_STARTED', '网页连接中断后，未能确认工具连接器已启动。原消息可能仍在处理，未重发。', 504);
     }
 
     /**

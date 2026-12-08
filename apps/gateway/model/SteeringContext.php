@@ -135,6 +135,7 @@ final class SteeringContext
         $full = json_decode((string) $spec['full_context_json'], true, 128, JSON_THROW_ON_ERROR);
         $known = (array) ($prior['messages'] ?? []);
         $systems = (array) ($prior['system'] ?? []);
+        $receiptSuffix = null;
         if (ContextHistory::nativeMessageHistoryCanonical(array_slice($full['messages'], 0, count($known)))
             !== ContextHistory::nativeMessageHistoryCanonical($known)
             || ContextHistory::canonical(array_slice($full['system'], 0, count($systems))) !== ContextHistory::canonical($systems)) {
@@ -142,8 +143,19 @@ final class SteeringContext
             // Web grouping. Reuse only the source-bound journal proof, in both chat modes.
             $restored = ContextHistory::legacyMailboxReceiptPrefixUnlocked($source, $prior, $full,
                 !empty($spec['native_responses_lite']));
-            if ($restored === null) throw new GatewayError('steering_history_mismatch', '插话历史与原页不一致；未发送增量或全量上下文。', 409);
-            $known = $restored['messages'];
+            if ($restored !== null) {
+                $known = $restored['messages'];
+            } else {
+                $receiptSuffix = $spec['receipt_steering_suffix'] ?? null;
+                // There is no need to infer a suffix from the old transcript when the exact
+                // current batch already identifies the new instructions. The broker below
+                // still verifies each result before it can retire the original tool wait.
+                if (empty($spec['steering_restart']) || empty($spec['tool_outputs']) || empty($spec['steering_messages'])
+                    || $source['id'] !== ($spec['previous_response_id'] ?? null)
+                    || $source['id'] !== ($receiptSuffix['source_response_id'] ?? null)) {
+                    throw new GatewayError('steering_history_mismatch', '插话历史与原页不一致；未发送增量或全量上下文。', 409);
+                }
+            }
         }
         // A completed receipt can still be waiting for MCP delivery when steering wins the race.
         // Include its original call/result records, with exact text/image content, before the new suffix.
@@ -156,8 +168,8 @@ final class SteeringContext
         }
         $pending = array_values(array_filter($known, static fn(array $record): bool =>
             isset($pendingIds[(string) ($record['call_id'] ?? '')])));
-        $delta = ['version' => $full['version'], 'system' => array_slice($full['system'], count($systems)),
-            'messages' => array_merge($pending, array_slice($full['messages'], count($known)))];
+        $delta = ['version' => $full['version'], 'system' => $receiptSuffix['system'] ?? array_slice($full['system'], count($systems)),
+            'messages' => array_merge($pending, $receiptSuffix['messages'] ?? array_slice($full['messages'], count($known)))];
         $binding = !empty($source['mcp_binding_id'])
             ? $db->table('gateway_mcp_bindings')->where('id', $source['mcp_binding_id'])->find() : null;
         $proof = ['mode' => 'exact_prefix', 'steering' => true, 'request_hash' => $spec['request_hash'],

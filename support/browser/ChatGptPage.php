@@ -761,13 +761,14 @@ JS);
     public static function userStopExpression(string $url, array $tokens, array $users, bool $click,
         bool $requireWitness = false, bool $acceptedInitialUser = false, string $chatMode = 'temporary',
         bool $verifiedSavedChat = false, bool $confirm = false, string $initialBindingMarker = '',
-        string $temporarySubmission = ''): string
+        string $temporarySubmission = '', bool $allowLaterWebTurns = false): string
     {
         $expected = json_encode(['url' => $url, 'tokens' => array_values($tokens), 'users' => array_values($users),
             'click' => $click, 'requireWitness' => $requireWitness,
             'acceptedInitialUser' => $acceptedInitialUser, 'chatMode' => $chatMode,
             'verifiedSavedChat' => $verifiedSavedChat, 'confirm' => $confirm,
-            'initialBindingMarker' => $initialBindingMarker, 'temporarySubmission' => $temporarySubmission], JSON_THROW_ON_ERROR);
+            'initialBindingMarker' => $initialBindingMarker, 'temporarySubmission' => $temporarySubmission,
+            'allowLaterWebTurns' => $allowLaterWebTurns], JSON_THROW_ON_ERROR);
         return self::wrap('const expected=' . $expected . ";\n" . <<<'JS'
 const composer=visibleOne(COMPOSER),rows=userTurns();
 const latest=rows.at(-1),identity=latest?turnId(latest,rows.length-1,'user'):null;
@@ -836,6 +837,15 @@ const stops=[...new Set([
 evidence.stop_count=stops.length;
 if(stops.length>1)return {...evidence,owned:false,generation_running:true,editor_ready:!!composer,stopped:false};
 const stop=generationStop(),confirmation=generationStopConfirmation();
+// An earlier exact submission identifies the retained page when a user has continued
+// it directly. It does not authorize stopping that newer answer.
+const sourceToken=expected.tokens[0];
+const laterWebTurn=expected.allowLaterWebTurns&&!!sourceToken&&!tokenWitness&&!initialBindingWitness
+    &&String(location.href||'')===expected.url&&(expected.chatMode==='temporary'||expected.verifiedSavedChat)
+    &&rows.slice(0,-1).some((row,index)=>!expected.users.includes(ids[index])
+        &&String(row?.textContent||'').includes(sourceToken));
+if(laterWebTurn)return {...evidence,owned:true,later_web_turn:true,generation_running:!!stop||confirmation.present,
+    editor_ready:!!composer&&!confirmation.present,stopped:false};
 // An idle owned composer acknowledges a stop; a running answer also needs its task message witness.
 if(!owned||((stop||confirmation.present||expected.requireWitness)&&!witness))
     return {...evidence,owned:false,generation_running:!!stop||confirmation.present,editor_ready:!!composer,stopped:false};
