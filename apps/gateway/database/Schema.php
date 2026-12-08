@@ -590,6 +590,10 @@ final class Schema
                         AND NOT EXISTS (SELECT 1 FROM gateway_response_payload_refs WHERE task_id=OLD.task_id AND digest=OLD.digest);
                     END',
             ],
+            73 => [
+                // Stop, steering and stream recovery poll for specific events of one turn.
+                'CREATE INDEX gateway_task_events_turn_type ON gateway_task_events(task_id,turn_id,event_type)',
+            ],
         ];
     }
 

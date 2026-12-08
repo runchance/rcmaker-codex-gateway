@@ -14,11 +14,8 @@ use RC\Config;
 final class GatewayMaintenance
 {
     private const WAL_RECLAIM_BYTES = 64 * 1024 * 1024;
-    private const WAL_RECLAIM_INTERVAL_SECONDS = 15;
 
     private bool $compressionChecked = false;
-    private float $nextWalReclaimAt = 0;
-    private ?array $walCheckpoint = null;
     /** @param string $type Framework runtime. @param mixed $worker Owning worker. @param string $timer Framework timer class. */
     public function __construct($type, $worker, $timer)
     {
@@ -64,25 +61,21 @@ final class GatewayMaintenance
         });
     }
 
+    /** Write back committed pages and reclaim large WAL files before writing any free-page changes. */
     private function maintainWal(): void
     {
-        $now = hrtime(true) / 1e9;
         $wal = (string) Config::get('gateway', 'database_file') . '-wal';
         clearstatcache(true, $wal);
         $oversized = (int) @filesize($wal) >= self::WAL_RECLAIM_BYTES;
-        $previous = $this->walCheckpoint;
-        $this->walCheckpoint = null;
-        if ($oversized && $previous !== null && $now >= $this->nextWalReclaimAt) {
-            if (Schema::tryReclaimWal($previous) !== null) {
-                $this->nextWalReclaimAt = $now + self::WAL_RECLAIM_INTERVAL_SECONDS;
-                return;
-            }
-        }
-        // Run a single checkpoint per tick. Bulk writes back through PASSIVE, outside
-        // both task admission and a SQLite writer lock.
+        // PASSIVE copies bulk data without holding SQLite's writer lock.
         $checkpoint = Schema::checkpointWal($oversized);
         if ($checkpoint['busy'] !== 0 || $checkpoint['frames'] < 0) return;
-        if ($oversized) $this->walCheckpoint = $checkpoint;
+        if ($oversized) {
+            // Use the fresh backfill boundary immediately. Vacuuming here could append
+            // another large tail before the reset, even with no new task writes.
+            Schema::tryReclaimWal($checkpoint);
+            return;
+        }
         if ($checkpoint['frames'] === $checkpoint['checkpointed']) {
             Schema::reclaimFreePages();
         }

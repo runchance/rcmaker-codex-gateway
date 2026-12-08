@@ -4508,10 +4508,18 @@ final class TaskLedger
     /** Read pending records for this exact durable turn, retaining their original role, ID and content. */
     public static function pendingOperationalContextUnlocked(array $source): array
     {
-        $events = SDB(null, 'medoo', 'sqlite')->table('gateway_task_events')->where('task_id', (string) $source['task_id'])
-            ->where('turn_id', (string) $source['durable_turn_id'])
-            ->where('event_type', 'IN', ['native_context_update_queued', 'native_context_updates_attached'])
-            ->order([['id', 'ASC']])->select();
+        // SQLite may otherwise walk the task-wide timeline to avoid sorting. Limit the
+        // read to this turn's two event types, then keep their original overall order.
+        try {
+            $events = DB('medoo', 'sqlite')->query('SELECT id,event_type,data_json FROM gateway_task_events
+                INDEXED BY gateway_task_events_turn_type
+                WHERE task_id=:task AND turn_id=:turn
+                    AND event_type IN (\'native_context_update_queued\',\'native_context_updates_attached\')
+                ORDER BY id ASC', [':task'=>(string) $source['task_id'], ':turn'=>(string) $source['durable_turn_id']])
+                ?->fetchAll(\PDO::FETCH_ASSOC);
+        } catch (\PDOException) {
+            throw new GatewayError('storage_unavailable', '环境更新记录暂不可读取。', 503);
+        }
         if (!is_array($events)) throw new GatewayError('storage_unavailable', '环境更新记录暂不可读取。', 503);
         $pending = [];
         $policies = [];
