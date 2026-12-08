@@ -18,7 +18,8 @@ final class NativeAgentAssignment
         $scope = $spec['budget']['native_subagent'] ?? null;
         $records = (array)($spec['native_agent_records'] ?? []);
         if (!is_array($scope) || $records === [] || !method_exists(CodexSubagent::class, 'sessionPath')) return $spec;
-        CodexSubagent::scope((string)$scope['parent_thread_id']);
+        $parentScope = CodexSubagent::scope((string)$scope['parent_thread_id']);
+        $parentPath = $parentScope['agent_path'] ?? '/root';
         $path = CodexSubagent::sessionPath((string)$scope['thread_id']);
         if ($path === null) return $spec;
         $wanted = [];
@@ -32,28 +33,45 @@ final class NativeAgentAssignment
         if (!is_resource($stream)) return $spec;
         try {
             $header = json_decode((string)fgets($stream, 262145), true);
-            if (($header['payload']['id'] ?? null) !== $scope['thread_id']) return $spec;
+            if (($header['type'] ?? '') !== 'session_meta' || ($header['payload']['id'] ?? null) !== $scope['thread_id']) {
+                return $spec;
+            }
             $size = fstat($stream)['size'];
             $offset = max(0, $size - 8388608);
-            fseek($stream, $offset);
-            if ($offset > 0) fgets($stream);
+            $createdAt = self::nativeTimestamp($header['payload']['timestamp'] ?? null);
+            $headerAt = self::nativeTimestamp($header['timestamp'] ?? null);
+            // Only a scan from the verified session header can distinguish the initial
+            // spawn from a later NEW_TASK delivered to a reused agent.
+            $canProveInitial = $offset === 0 && $createdAt !== null && $headerAt !== null && $createdAt <= $headerAt;
+            if ($offset > 0) {
+                fseek($stream, $offset);
+                fgets($stream);
+            }
             while (($line = fgets($stream, 1048577)) !== false) {
                 if (!str_ends_with($line, "\n")) {
+                    $canProveInitial = false;
                     while (!feof($stream) && !str_ends_with($line, "\n")) $line = (string)fgets($stream, 1048577);
                     continue;
                 }
                 if (!str_contains($line, '"agent_message"')) continue;
                 $row = json_decode($line, true);
+                if (!is_array($row)) { $canProveInitial = false; continue; }
                 $message = $row['payload'] ?? null;
                 if (($row['type'] ?? '') !== 'response_item' || !is_array($message)
-                    || ($message['type'] ?? '') !== 'agent_message' || !isset($wanted[$message['id'] ?? ''])) continue;
+                    || ($message['type'] ?? '') !== 'agent_message') continue;
+                $initial = $canProveInitial && ($message['author'] ?? '') === $parentPath
+                    && ($message['recipient'] ?? '') === $scope['agent_path'];
+                if ($initial) $canProveInitial = false;
+                if (!isset($wanted[$message['id'] ?? ''])) continue;
                 $context = ContextHistory::compile([$message], '');
                 $record = $context['messages'][0] ?? null;
                 if (!is_array($record) || ($record['recipient'] ?? '') !== $scope['agent_path']) continue;
-                if (!is_string($row['timestamp'] ?? null) || $row['timestamp'] === '') continue;
-                try { $at = (float)(new \DateTimeImmutable($row['timestamp']))->format('U.u'); }
-                catch (\Throwable) { continue; }
+                $at = self::nativeTimestamp($row['timestamp'] ?? null);
+                if ($at === null) continue;
                 $facts = ['record_sha256'=>hash('sha256', ContextHistory::canonical($record)), 'at'=>$at];
+                if ($initial && $headerAt <= $at && self::initialRecord($record, $scope, $parentPath)) {
+                    $facts['spawn_at'] = $createdAt;
+                }
                 if (count(self::$nativeDeliveries) >= 256) array_shift(self::$nativeDeliveries);
                 self::$nativeDeliveries[$path . '|' . $message['id']] = $facts;
                 $spec['native_agent_evidence'][$message['id']] = $facts;
@@ -63,6 +81,15 @@ final class NativeAgentAssignment
         } finally { fclose($stream); }
         return $spec;
     }
+
+    /** Read the native session or event time with its original fractional seconds. */
+    private static function nativeTimestamp(mixed $value): ?float
+    {
+        if (!is_string($value) || $value === '') return null;
+        try { return (float)(new \DateTimeImmutable($value))->format('U.u'); }
+        catch (\Throwable) { return null; }
+    }
+
     /**
      * Project proven parent NEW_TASK/MESSAGE records at browser dispatch preparation. The canonical
      * native archive stays byte-for-byte unchanged for receipt, restart and checkpoint matching.
@@ -338,8 +365,17 @@ final class NativeAgentAssignment
             ->find('delivered_at,completed_at,status');
         return is_array($call) && $call['delivered_at'] !== null
             && (int)$call['delivered_at'] <= (int)ceil($evidence['at'])
-            && ($call['status'] === 'delivered' || ($call['completed_at'] !== null
-                && (int)$call['completed_at'] >= (int)floor($evidence['at'])));
+            && ($call['status'] === 'delivered' || self::completedSpawnCoversDelivery($call, $evidence));
+    }
+
+    /** A newly spawned child can log its first assignment after the parent tool returns. */
+    private static function completedSpawnCoversDelivery(array $call, array $evidence): bool
+    {
+        if ($call['completed_at'] === null) return false;
+        if ((int)$call['completed_at'] >= (int)floor($evidence['at'])) return true;
+        if (!isset($evidence['spawn_at']) || $call['delivered_at'] === null) return false;
+        $spawnSecond = (int)floor($evidence['spawn_at']);
+        return (int)$call['delivered_at'] <= $spawnSecond && $spawnSecond <= (int)$call['completed_at'];
     }
 
     /** Prove a unique parent's exact followup within its native delivery interval; never replay that call. */
@@ -382,7 +418,7 @@ final class NativeAgentAssignment
             $arguments = json_decode((string)$call['arguments_json'], true, 32);
             if ($call['wire_name'] === 'collaboration__spawn_agent') {
                 if (!is_array($pin) && $call['status'] === 'completed'
-                    && ($call['completed_at'] === null || (int)$call['completed_at'] < (int)floor($evidence['at']))) continue;
+                    && !self::completedSpawnCoversDelivery($call, $evidence)) continue;
                 $message = self::message($call, $scope, $parentPath);
                 if ($message === null || (is_array($pin)
                     && !hash_equals((string)($pin['message_sha256'] ?? ''), hash('sha256', $message)))) continue;
