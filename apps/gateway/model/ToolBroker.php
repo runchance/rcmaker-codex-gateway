@@ -1468,33 +1468,30 @@ final class ToolBroker
         if (!is_array($calls)) throw new GatewayError('storage_unavailable', '工具执行回执暂不可读取。', 503);
         if ($calls === []) return true;
         $context ??= json_decode((string)($job['transport_context_json'] ?? $job['context_json']), true);
-        $receipts = [];
-        foreach ($context['messages'] ?? [] as $message) {
-            if (in_array($message['type'] ?? '', ['function_call_output','custom_tool_call_output','tool_search_output'], true)
-                && is_string($message['call_id'] ?? null) && array_key_exists('output', $message)) {
-                $receipts[$message['call_id']] = $message['output'];
-            }
-        }
+        $receipts = self::contextReceiptRecords((array) $context);
         foreach ($calls as $call) {
             $result = json_decode((string)($call['result_json'] ?? ''), true);
             if ($call['status'] === 'cancelled'
                 && (!empty($result['steering_interrupted']) || !empty($result['conversation_capacity_interrupted']))) continue;
+            $receipt = $receipts[(string) $call['call_id']] ?? null;
             if ($call['status'] !== 'completed'
                 || ($call['result_delivered_at'] === null && empty($result['canonical_handoff_response_id']))
-                || !array_key_exists((string)$call['call_id'], $receipts)) return false;
-            if (!empty($result['output_is_content_parts'])) {
+                || $receipt === null) return false;
+            if ($receipt['type'] === 'tool_search_output') {
+                if (!is_array($result) || !self::canonicalReceiptMatches($call, $result, $receipts)) return false;
+            } elseif (!empty($result['output_is_content_parts'])) {
                 $wire = $result['output'] ?? null;
                 if (!is_string($wire) || !hash_equals((string)$call['result_hash'], hash('sha256', $wire))) return false;
                 $projected = ContextHistory::toolOutputFromWire($wire);
                 if ($projected === null || ContextHistory::canonical($projected)
-                    !== ContextHistory::canonical($receipts[$call['call_id']])) return false;
+                    !== ContextHistory::canonical($receipt['output'])) return false;
             } elseif (!hash_equals((string)$call['result_hash'],
-                ContextHistory::toolReceiptHash($receipts[$call['call_id']]))) {
+                ContextHistory::toolReceiptHash($receipt['output']))) {
                 $wire = $result['output'] ?? null;
                 $projected = is_string($wire) ? ContextHistory::toolOutputFromWire($wire) : null;
                 if ($projected === null || !hash_equals((string)$call['result_hash'], hash('sha256', $wire))
                     || ContextHistory::canonical($projected)
-                    !== ContextHistory::canonical($receipts[$call['call_id']])) return false;
+                    !== ContextHistory::canonical($receipt['output'])) return false;
             }
             $settledCallIds[] = (string)$call['call_id'];
         }
@@ -3412,13 +3409,7 @@ final class ToolBroker
                 !== ContextHistory::canonical($steering))) {
             throw new GatewayError('tool_steering_context_incomplete', '新网页缺少完整的用户指令历史。', 409);
         }
-        $receipts = [];
-        foreach ($context['messages'] as $message) {
-            if (!is_array($message) || !in_array($message['type'] ?? '',
-                ['function_call_output', 'custom_tool_call_output', 'tool_search_output'], true)
-                || !is_string($message['call_id'] ?? null) || !array_key_exists('output', $message)) continue;
-            $receipts[$message['call_id']] = $message['output'];
-        }
+        $receipts = self::contextReceiptRecords($context);
         $db = SDB(null, 'medoo', 'sqlite');
         $rows = $db->table('gateway_tool_invocations')->where('binding_id', (string) $binding['id'])->select();
         if (!is_array($rows)) throw new GatewayError('storage_unavailable', '工具调用状态暂不可读取。', 503);
@@ -3593,21 +3584,51 @@ final class ToolBroker
         ];
     }
 
-    /** Verify the persisted native receipt is present in the replacement page's canonical history. */
+    /**
+     * Index native receipt records while preserving their type for verification.
+     * @return array<string,array>|null Null when unique receipt evidence is required and an ID repeats.
+     */
+    private static function contextReceiptRecords(array $context, bool $unique = false): ?array
+    {
+        $receipts = [];
+        foreach ((array) ($context['messages'] ?? []) as $message) {
+            if (!is_array($message) || !in_array($message['type'] ?? '',
+                ['function_call_output', 'custom_tool_call_output', 'tool_search_output'], true)
+                || !is_string($message['call_id'] ?? null)) continue;
+            $callId = $message['call_id'];
+            if ($unique && array_key_exists($callId, $receipts)) return null;
+            if ($message['type'] === 'tool_search_output' || array_key_exists('output', $message)) {
+                $receipts[$callId] = $message;
+            }
+        }
+        return $receipts;
+    }
+
+    /** Verify the stored wire digest and its corresponding native receipt in canonical history. */
     private static function canonicalReceiptMatches(array $row, array $result, array $receipts,
         ?string $expectedHash = null): bool
     {
-        $callId = (string) $row['call_id'];
-        if (!array_key_exists($callId, $receipts) || !is_string($result['output'] ?? null)) return false;
+        $receipt = $receipts[(string) $row['call_id']] ?? null;
+        if ($receipt === null || !is_string($result['output'] ?? null)) return false;
         $wire = $result['output'];
         $hash = $expectedHash ?? (string) ($row['result_hash'] ?? '');
         if (!hash_equals($hash, hash('sha256', $wire))) return false;
+        if ($receipt['type'] === 'tool_search_output'
+            && (array_key_exists('tools', $receipt) || !array_key_exists('output', $receipt))) {
+            // The original wire digest preserves key order. Canonical history can reorder
+            // keys inside the discovered tool schemas and omit the default completed status.
+            $native = json_decode($wire, true);
+            return is_array($native) && ContextHistory::canonical($native) === ContextHistory::canonical([
+                'status' => $receipt['status'] ?? 'completed',
+                'tools' => $receipt['tools'] ?? [],
+            ]);
+        }
         if (!empty($result['output_is_content_parts'])) {
             $projected = ContextHistory::toolOutputFromWire($wire);
             return $projected !== null && ContextHistory::canonical($projected)
-                === ContextHistory::canonical($receipts[$callId]);
+                === ContextHistory::canonical($receipt['output']);
         }
-        return hash_equals($hash, ContextHistory::toolReceiptHash($receipts[$callId]));
+        return hash_equals($hash, ContextHistory::toolReceiptHash($receipt['output']));
     }
 
     /**
@@ -3684,18 +3705,8 @@ final class ToolBroker
         $contextJson = (string)($handoff['transport_context_json'] ?: $handoff['context_json']);
         $context = json_decode($contextJson, true);
         if (!is_array($context)) return false;
-        $receipts = [];
-        foreach ((array)($context['messages'] ?? []) as $message) {
-            if (!is_array($message) || !in_array($message['type'] ?? '',
-                ['function_call_output', 'custom_tool_call_output', 'tool_search_output'], true)
-                || !is_string($message['call_id'] ?? null)) continue;
-            $callId = $message['call_id'];
-            if (array_key_exists($callId, $receipts)) return false;
-            if (($message['type'] ?? '') === 'tool_search_output') {
-                $receipts[$callId] = ['status'=>$message['status'] ?? 'completed', 'tools'=>$message['tools'] ?? []];
-            } elseif (array_key_exists('output', $message)) $receipts[$callId] = $message['output'];
-        }
-        return self::canonicalReceiptMatches($call, $result, $receipts);
+        $receipts = self::contextReceiptRecords($context, unique: true);
+        return $receipts !== null && self::canonicalReceiptMatches($call, $result, $receipts);
     }
 
     /**
@@ -3749,18 +3760,8 @@ final class ToolBroker
         $contextJson = (string)($next['transport_context_json'] ?: $next['context_json']);
         $context = json_decode($contextJson, true);
         if (!is_array($context)) return false;
-        $receipts = [];
-        foreach ((array)($context['messages'] ?? []) as $message) {
-            if (!is_array($message) || !in_array($message['type'] ?? '',
-                ['function_call_output','custom_tool_call_output','tool_search_output'], true)
-                || !is_string($message['call_id'] ?? null)) continue;
-            $callId = $message['call_id'];
-            if (array_key_exists($callId, $receipts)) return false;
-            if (($message['type'] ?? '') === 'tool_search_output') {
-                $receipts[$callId] = ['status'=>$message['status'] ?? 'completed', 'tools'=>$message['tools'] ?? []];
-            } elseif (array_key_exists('output', $message)) $receipts[$callId] = $message['output'];
-        }
-        return self::canonicalReceiptMatches($call, $result, $receipts);
+        $receipts = self::contextReceiptRecords($context, unique: true);
+        return $receipts !== null && self::canonicalReceiptMatches($call, $result, $receipts);
     }
 
     /**
