@@ -134,6 +134,7 @@ function gatewayMcpEmit(array $response, ?array $request, int $sequence, float $
             $offset += $written;
         }
         $flushed = $offset === $length && fflush(STDOUT);
+        $frameWrittenMs = (int) round((microtime(true) - $started) * 1000);
         $method = is_string($request['method'] ?? null) ? $request['method'] : null;
         $toolName = $method === 'tools/call' && is_string($request['params']['name'] ?? null)
             ? $request['params']['name'] : null;
@@ -162,9 +163,11 @@ function gatewayMcpEmit(array $response, ?array $request, int $sequence, float $
         gatewayMcpTrace('response', [
             'method' => $method, 'tool' => $toolName, 'sequence' => $sequence,
             'duration_ms' => (int) round((microtime(true) - $started) * 1000),
+            'frame_written_ms' => $frameWrittenMs,
             'output_bytes' => $length, 'lock_wait_ms' => $lockWaitMs,
             'memory_peak_bytes' => memory_get_peak_usage(true),
             'flushed' => $flushed,
+            'pending' => !empty($structured['pending']),
             'error_code' => is_int($error['code'] ?? null) ? $error['code'] : null,
             'is_error' => !empty($result['isError']),
             'tool_error_code' => !empty($result['isError']) && is_string($toolError) ? $toolError : null,
@@ -199,14 +202,18 @@ function gatewayMcpToolWorker(string $lockPath, int $sequence, float $started, ?
         $decoded = json_decode($line, true, 64, JSON_THROW_ON_ERROR);
         if (!is_array($decoded)) throw new UnexpectedValueException('Invalid MCP request');
         $request = $decoded;
-        $phase = 'bootstrap';
-        // An already-running parent may still launch workers with the older four-argument
-        // command until its normal reload. Keep those in-flight connections usable.
-        McpProtocol::setSessionScope($sessionScope === '' ? null : $sessionScope);
-        gatewayMcpBootstrap();
-        $phase = 'handle';
-        $response = McpProtocol::handle($request);
-        $receipt = McpProtocol::takeHostReceipt();
+        $receipt = null;
+        $response = McpProtocol::expiredToolRequest($request, $started);
+        if ($response === null) {
+            $phase = 'bootstrap';
+            // An already-running parent may still launch workers with the older four-argument
+            // command until its normal reload. Keep those in-flight connections usable.
+            McpProtocol::setSessionScope($sessionScope === '' ? null : $sessionScope);
+            gatewayMcpBootstrap();
+            $phase = 'handle';
+            $response = McpProtocol::handle($request, $started);
+            $receipt = McpProtocol::takeHostReceipt();
+        }
         if (is_array($response)) {
             $phase = 'emit';
             $emitStarted = true;
@@ -325,9 +332,15 @@ try {
             gatewayMcpTrace('cancellation_observed', ['active_workers' => count($children)]);
         }
         if ($method === 'tools/call' && array_key_exists('id', $request ?? [])) {
-            while (count($children) >= $maxChildren) {
+            $dispatchDeadline = $requestStarted + McpProtocol::HOST_RPC_SLICE_MS / 1000;
+            while (count($children) >= $maxChildren && microtime(true) < $dispatchDeadline) {
                 gatewayMcpReap($children);
                 if (count($children) >= $maxChildren) usleep(20000);
+            }
+            $expired = McpProtocol::expiredToolRequest($request, $requestStarted);
+            if ($expired !== null) {
+                gatewayMcpEmit($expired, $request, $requestSequence, $requestStarted, $lockPath);
+                continue;
             }
             $child = proc_open(\support\process\GatewayEntrypoint::command('--gateway-mcp', ['--tool-worker', $lockPath,
                     (string) $requestSequence, (string) $requestStarted, $sessionScope]),
@@ -356,7 +369,7 @@ try {
         }
         try {
             $response = $request !== null
-                ? McpProtocol::handle($request)
+                ? McpProtocol::handle($request, $requestStarted)
                 : ['jsonrpc' => '2.0', 'id' => null,
                     'error' => ['code' => -32600, 'message' => 'Invalid Request']];
         } catch (Throwable) {

@@ -72,14 +72,14 @@ final class DiagnosticExport
         'request_fingerprint', 'response_fingerprint', 'proxy_connect_status', 'curl_result',
         'request_bytes', 'body_bytes', 'stream_started', 'terminal_type', 'done_seen',
         'pause_count', 'resume_count', 'queue_peak', 'client_open', 'abort_reason',
-        'flushed', 'is_error', 'tool_error_code', 'result_delivered_at', 'result_delivered_at_us',
+        'flushed', 'pending', 'is_error', 'tool_error_code', 'result_delivered_at', 'result_delivered_at_us',
         'page_error_code', 'stopped_thinking_visible', 'network_retry_available',
         'expected_count', 'matched_count', 'preview_count', 'wait_budget_ms', 'upload_pending', 'upload_error', 'duplicate', 'native_input_observed',
         'tool_invocations_pending', 'tool_receipts_pending', 'mcp_activities_pending',
         'received_bytes', 'encoded_bytes', 'data_events', 'last_data_age_ms', 'connection_reused',
         'browser_elapsed_ms', 'browser_last_data_age_ms', 'response_headers_ms', 'retry_after_seconds',
         'edge_trace_id', 'upstream_request_id', 'from_service_worker', 'from_disk_cache',
-        'lock_wait_ms', 'memory_peak_bytes',
+        'lock_wait_ms', 'frame_written_ms', 'memory_peak_bytes',
     ];
 
     /**

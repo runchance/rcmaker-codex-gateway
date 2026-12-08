@@ -53,13 +53,14 @@ final class McpProtocol
     /**
      * Dispatch one MCP request. Proven retired steering capabilities receive a terminal
      * control notice without regaining host access; unknown capabilities remain errors.
+     * @param ?float $receivedAt Local stdio receipt time, including worker queue and boot time.
      * @return array<string,mixed>|null Null means JSON-RPC notification: no reply frame.
      */
-    public static function handle(array $request): ?array
+    public static function handle(array $request, ?float $receivedAt = null): ?array
     {
         self::$hostReceipt = null;
         self::$rpcDeadlineAt = null;
-        $startedAt = microtime(true);
+        $startedAt = $receivedAt !== null && $receivedAt > 0.0 ? $receivedAt : microtime(true);
         Schema::initialize();
         $jsonrpc = $request['jsonrpc'] ?? null;
         $method = $request['method'] ?? null;
@@ -78,6 +79,8 @@ final class McpProtocol
         }
         self::$rpcDeadlineAt = $startedAt + self::HOST_RPC_SLICE_MS / 1000;
         try {
+            $expired = self::expiredToolRequest($request, $startedAt);
+            if ($expired !== null) return $expired;
             return match ($method) {
                 'initialize' => self::initialize($id, $params),
                 'ping' => self::ok($id, new \stdClass()),
@@ -124,6 +127,22 @@ final class McpProtocol
             // A reusable stdio process must not lend an old RPC's deadline to another call.
             self::$rpcDeadlineAt = null;
         }
+    }
+
+    /** Respond while the tunnel can still deliver a request that expired before local dispatch. */
+    public static function expiredToolRequest(array $request, float $receivedAt): ?array
+    {
+        if (($request['jsonrpc'] ?? null) !== '2.0' || ($request['method'] ?? null) !== 'tools/call'
+            || !array_key_exists('id', $request)
+            || $receivedAt <= 0.0 || microtime(true) < $receivedAt + self::HOST_RPC_SLICE_MS / 1000) return null;
+        $message = 'The MCP request expired before local dispatch. This request did not start a host operation. '
+            . 'To collect an already issued call, keep waiting for its original call_id.';
+        return self::ok($request['id'], [
+            'content'=>[['type'=>'text','text'=>$message]],
+            'structuredContent'=>['ok'=>false,'code'=>'MCP_REQUEST_EXPIRED_BEFORE_DISPATCH',
+                'execution_status'=>'not_dispatched','message'=>$message],
+            'isError'=>true,
+        ]);
     }
 
     /** Negotiate the existing synchronous tool ABI and support catalog refresh notifications. */
