@@ -26,10 +26,11 @@ final class BrowserState
         return $heartbeat > 0 && $heartbeat >= ($now ?? time()) - self::WORKER_HEARTBEAT_MAX_AGE_SECONDS;
     }
 
-    /** Read the singleton state. @return array @throws GatewayError */
+    /** Read the singleton state and exhaust the result before returning to the browser loop. @return array @throws GatewayError */
     public static function state(): array
     {
-        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_state')->where('id', 1)->find();
+        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_browser_state')->where('id', 1)->limit(1)->select();
+        $row = $rows[0] ?? null;
         if (!is_array($row)) {
             throw new GatewayError('BROWSER_STATE_UNAVAILABLE', '浏览器工作区状态暂不可读取。', 503);
         }

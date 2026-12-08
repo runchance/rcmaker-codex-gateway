@@ -157,25 +157,27 @@ final class NetworkSettings
         });
     }
 
-    /** Read the aggregate pointer for a transactional workflow, rather than a separate CRUD screen. @return array @throws GatewayError */
+    /** Read and exhaust the network state result so idle workers release their WAL snapshot. @return array @throws GatewayError */
     public static function state(): array
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $row = $db->table('gateway_network_state')->where('id', 1)->find();
+        $rows = $db->table('gateway_network_state')->where('id', 1)->limit(1)->select();
+        $row = $rows[0] ?? null;
         if (!is_array($row)) {
             throw new GatewayError('STORAGE_UNAVAILABLE', '网络配置暂不可读取。', 503);
         }
         return $row;
     }
 
-    /** Internal revision lookup used by the aggregate/worker. Never return this row directly over HTTP. @return array @throws GatewayError */
+    /** Read and exhaust a revision for internal use only. The row can contain protected fields. @return array @throws GatewayError */
     public static function revision(int $id): array
     {
         $db = SDB(null, 'medoo', 'sqlite');
-        $row = $db->table('gateway_network_revisions')->where('id', $id)->find();
-        if ($row === false) {
+        $rows = $db->table('gateway_network_revisions')->where('id', $id)->limit(1)->select();
+        if ($rows === false) {
             throw new GatewayError('STORAGE_UNAVAILABLE', '网络配置暂不可读取。', 503);
         }
+        $row = $rows[0] ?? null;
         if (!is_array($row)) {
             throw new GatewayError('REVISION_NOT_FOUND', '指定配置版本不存在。', 404);
         }

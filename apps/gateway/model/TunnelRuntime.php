@@ -47,10 +47,12 @@ final class TunnelRuntime
         ];
     }
 
+    /** Read and exhaust the tunnel state result before the worker returns to its timer. @return array @throws GatewayError */
     public static function state(): array
     {
         Schema::initialize();
-        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_tunnel_state')->where('id', 1)->find();
+        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_tunnel_state')->where('id', 1)->limit(1)->select();
+        $row = $rows[0] ?? null;
         if (!is_array($row)) throw new GatewayError('STORAGE_UNAVAILABLE', '工具隧道状态暂不可读取。', 503);
         return $row;
     }

@@ -160,9 +160,11 @@ final class BrowserLoginLifecycle
     }
 
     /** Read the singleton through the configured framework connection. @throws GatewayError */
+    /** Read and exhaust the current login lifecycle result. */
     private static function row(): array
     {
-        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_login_lifecycle')->where('id', 1)->find();
+        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_login_lifecycle')->where('id', 1)->limit(1)->select();
+        $row = $rows[0] ?? null;
         if (!is_array($row)) throw new GatewayError('LOGIN_LIFECYCLE_UNAVAILABLE', '登录提醒状态暂不可读取。', 503);
         return $row;
     }

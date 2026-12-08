@@ -302,9 +302,11 @@ final class GatewaySettings
         return RuntimeCredential::reveal($row['protected_runtime_key']);
     }
 
+    /** Read and exhaust the singleton settings result. */
     private static function row(): array
     {
-        $row = SDB(null, 'medoo', 'sqlite')->table('gateway_settings')->where('id', 1)->find();
+        $rows = SDB(null, 'medoo', 'sqlite')->table('gateway_settings')->where('id', 1)->limit(1)->select();
+        $row = $rows[0] ?? null;
         if (!is_array($row)) throw new GatewayError('STORAGE_UNAVAILABLE', '工具设置暂不可读取。', 503);
         return $row;
     }
