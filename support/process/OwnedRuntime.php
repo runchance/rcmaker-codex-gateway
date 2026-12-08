@@ -10,7 +10,47 @@ final class OwnedRuntime
     public const LAUNCH_ACK_TIMEOUT = 1;
     public const LAUNCH_ACK_UNCONFIRMED = 2;
     public const VERIFIED_COPY_UNAVAILABLE = 3;
-    private const WINDOWS_CHROME_LAUNCH_ACK_SECONDS = 45;
+    private const WINDOWS_LAUNCH_ACK_SECONDS = 45;
+
+    private static function isWindowsDesktop(): bool
+    {
+        return PHP_OS_FAMILY === 'Windows' && PHP_SAPI === 'micro'
+            && is_file(dirname(__DIR__, 2) . '/config/desktop_build.php');
+    }
+
+    /**
+     * Build argv for a console program launched from Windows GUI Micro.
+     * @param list<string> $command Absolute executable path and its arguments.
+     * @param string $scope Runtime directory for the verified launcher copy.
+     * @param string $pidFile Optional private path for the actual child PID.
+     * @return list<string> Command for proc_open with its existing descriptors.
+     * @throws RuntimeException If the private launcher cannot be verified or prepared.
+     */
+    public static function backgroundCommand(array $command, string $scope, string $pidFile = '-'): array
+    {
+        if (!self::isWindowsDesktop()) return $command;
+        $scope = realpath($scope) ?: throw new RuntimeException('Private scope unavailable.');
+        $directory = $scope . '/.owned';
+        if (!is_dir($directory) && !@mkdir($directory, 0700) && !is_dir($directory)) {
+            throw new RuntimeException('Private launch directory unavailable.');
+        }
+        if (is_link($directory) || !self::inside(realpath($directory) ?: '', $scope)) {
+            throw new RuntimeException('Private launch directory escaped scope.');
+        }
+        $source = __DIR__ . '/native/windows-background-x64.exe';
+        $hash = self::sourceHash($source, basename($source), null);
+        $launcher = $directory . '/windows-background-' . substr($hash, 0, 16) . '.exe';
+        if (is_link($launcher . '.lock')) throw new RuntimeException('Unexpected link in the runtime copy lock.');
+        $lock = @fopen($launcher . '.lock', 'c');
+        if ($lock === false) throw new RuntimeException('Runtime copy lock unavailable.');
+        try {
+            if (!flock($lock, LOCK_EX)) throw new RuntimeException('Runtime copy lock unavailable.');
+            self::copyVerifiedFile($source, $launcher, $hash);
+        } finally {
+            fclose($lock);
+        }
+        return [$launcher, $pidFile, ...$command];
+    }
 
     /**
      * Give a Windows runtime a project-unique image name, keeping its signed bytes and DLL directory.
@@ -206,10 +246,10 @@ final class OwnedRuntime
                 'scope' => $scope, 'role' => $role, 'log' => $log], JSON_THROW_ON_ERROR);
             if (strlen($payload) > 1048575) throw new RuntimeException('Runtime handoff too large.');
             self::write($control, $payload . "\n");
-            // The Windows guardian checks and, when necessary, reclaims the private process
-            // tree before starting Chrome. Bounded OS queries can outlast the hello timeout.
-            if (PHP_OS_FAMILY === 'Windows' && $role === 'chrome') {
-                stream_set_timeout($control, self::WINDOWS_CHROME_LAUNCH_ACK_SECONDS);
+            // Windows ownership cleanup can outlast the hello timeout. A desktop
+            // tunnel additionally waits for the background launcher to report its PID.
+            if (PHP_OS_FAMILY === 'Windows' && ($role === 'chrome' || ($role === 'tunnel' && self::isWindowsDesktop()))) {
+                stream_set_timeout($control, self::WINDOWS_LAUNCH_ACK_SECONDS);
             }
             $ack = json_decode((string) fgets($control, 8192), true);
             if (!is_array($ack) || !hash_equals($token, (string) ($ack['token'] ?? ''))
@@ -265,7 +305,7 @@ final class OwnedRuntime
         if (!preg_match('/\A[a-z]{3,16}\z/', $role)) throw new RuntimeException('Invalid runtime role.');
         $name = self::imageName($scope, $role);
         $system = (getenv('SystemRoot') ?: 'C:\\Windows') . '\\System32\\';
-        $list = self::command([$system . 'tasklist.exe', '/FI', 'IMAGENAME eq ' . $name, '/FO', 'CSV', '/NH']);
+        $list = self::command([$system . 'tasklist.exe', '/FI', 'IMAGENAME eq ' . $name, '/FO', 'CSV', '/NH'], $scope);
         $found = false;
         foreach (preg_split('/\R/', $list['output']) ?: [] as $line) {
             $row = str_getcsv($line, ',', '"', '');
@@ -274,10 +314,10 @@ final class OwnedRuntime
         if ($list['exit'] === 0 && !$found) return;
         // tasklist can time out during console shutdown. The target is still the exact
         // installation/role identity, so reclaim it and require a subsequent zero-process check.
-        self::command([$system . 'taskkill.exe', '/IM', $name, '/T', '/F']);
+        self::command([$system . 'taskkill.exe', '/IM', $name, '/T', '/F'], $scope);
         $deadline = microtime(true) + 4;
         do {
-            $list = self::command([$system . 'tasklist.exe', '/FI', 'IMAGENAME eq ' . $name, '/FO', 'CSV', '/NH']);
+            $list = self::command([$system . 'tasklist.exe', '/FI', 'IMAGENAME eq ' . $name, '/FO', 'CSV', '/NH'], $scope);
             if ($list['exit'] === 0 && stripos($list['output'], '"' . $name . '"') === false) return;
             usleep(100000);
         } while (microtime(true) < $deadline);
@@ -324,6 +364,7 @@ final class OwnedRuntime
         stream_set_blocking($control, false);
         $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $child = null;
+        $pidFile = null;
         try {
             @fread($control, 8192);
             if (feof($control)) return 1;
@@ -331,11 +372,17 @@ final class OwnedRuntime
             // A cancelled launcher may have closed its socket while Windows cleanup ran.
             @fread($control, 8192);
             if (feof($control)) return 1;
+            if ($spec['role'] === 'tunnel' && self::isWindowsDesktop()) {
+                $pidFile = $scope . '/.owned/tunnel-pid-' . bin2hex(random_bytes(16));
+                $command = self::backgroundCommand($command, $scope, $pidFile);
+            }
             $child = proc_open($command, [0 => ['file', $null, 'r'], 1 => ['file', $spec['log'], 'a'],
                 2 => ['file', $spec['log'], 'a']], $pipes, $scope, $spec['environment'],
                 ['bypass_shell' => true]);
             if (!is_resource($child)) throw new RuntimeException('Private runtime launch failed.');
-            self::write($control, json_encode(['token' => $token, 'pid' => proc_get_status($child)['pid'],
+            $pid = $pidFile === null ? proc_get_status($child)['pid'] : self::backgroundChildPid($child, $control, $pidFile);
+            if ($pidFile !== null) @unlink($pidFile);
+            self::write($control, json_encode(['token' => $token, 'pid' => $pid,
                 'guardian_pid' => getmypid()], JSON_THROW_ON_ERROR) . "\n");
             while (true) {
                 $read = [$control]; $write = $except = [];
@@ -359,6 +406,7 @@ final class OwnedRuntime
                 } finally {
                     if (is_resource($child) && proc_get_status($child)['running']) proc_terminate($child);
                     if (is_resource($child)) self::wait($child, 3);
+                    if ($pidFile !== null && is_file($pidFile)) @unlink($pidFile);
                 }
             } else {
                 // The guardian is the live session/group leader, so this group cannot belong to another application.
@@ -372,6 +420,22 @@ final class OwnedRuntime
         return 0;
     }
 
+    /** Report the actual tunnel PID while the guardian tracks the launcher's process handle. */
+    private static function backgroundChildPid($child, $control, string $path): int
+    {
+        $deadline = microtime(true) + 15;
+        do {
+            $running = proc_get_status($child)['running'];
+            $bytes = is_file($path) ? @file_get_contents($path, false, null, 0, 5) : false;
+            if (is_string($bytes) && strlen($bytes) === 4 && ($pid = unpack('V', $bytes)[1]) > 0) return $pid;
+            if (!$running) break;
+            $read = [$control]; $write = $except = [];
+            @stream_select($read, $write, $except, 0, 30000);
+            if ($read !== [] && (@fread($control, 8192) !== '' || feof($control))) break;
+        } while (microtime(true) < $deadline);
+        throw new RuntimeException('Background runtime did not establish ownership.');
+    }
+
     /** @param resource $process Bounded wait; keep ownership when the process does not exit. */
     private static function wait($process, float $seconds): bool
     {
@@ -383,9 +447,10 @@ final class OwnedRuntime
         return false;
     }
 
-    /** Run a bounded local OS utility with array argv; no command interpreter or inherited shell profile. */
-    private static function command(array $args): array
+    /** Run a bounded, installation-scoped OS utility directly with array argv. */
+    private static function command(array $args, string $scope): array
     {
+        $args = self::backgroundCommand($args, $scope);
         $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $file = tmpfile();
         if ($file === false) throw new RuntimeException('Cannot buffer runtime utility output.');

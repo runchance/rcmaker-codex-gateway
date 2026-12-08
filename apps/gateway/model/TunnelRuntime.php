@@ -708,13 +708,15 @@ final class TunnelRuntime
     /** @return array{exit:int,stdout:string,stderr:string} */
     private static function run(array $command, array $env, int $timeoutMs): array
     {
+        $scope = self::root();
+        $command = \support\process\OwnedRuntime::backgroundCommand($command, $scope);
         $pipes = [];
-        $process = self::quiet(static function () use ($command, $env, &$pipes) {
+        $process = self::quiet(static function () use ($command, $env, $scope, &$pipes) {
             return proc_open($command, [
                 0 => ['pipe', 'r'],
                 1 => ['pipe', 'w'],
                 2 => ['pipe', 'w'],
-            ], $pipes, self::root(), $env, ['bypass_shell' => true]);
+            ], $pipes, $scope, $env, ['bypass_shell' => true]);
         });
         if (!is_resource($process)) throw new GatewayError('TUNNEL_PROCESS_FAILED', '无法启动项目私有工具隧道进程。', 503);
         fclose($pipes[0]);
