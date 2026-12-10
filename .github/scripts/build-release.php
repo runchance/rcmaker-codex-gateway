@@ -19,6 +19,7 @@ use app\gateway\model\WebTokenizer;
 /**
  * Noninteractive release adapter for the framework's native encrypted builder.
  * Run with PHP >=8.5.12 and -d phar.readonly=0 after composer install --no-dev.
+ * The default Windows desktop icon requires GD on the build host.
  * Required environment: RELEASE_TAG, RELEASE_COMMIT, TARGET_PLATFORM,
  * TARGET_ARCH, TARGET_MODE, RELEASE_WORK_DIR and RELEASE_OUTPUT_DIR.
  * Load Composer without ROOT_PATH until there is a private source tree.
@@ -500,10 +501,14 @@ final class GatewayReleaseBuilder
             $generated = [];
             if ($mode === 'desktop') {
                 $generated['config/desktop_build.php'] = '';
+                $configuredIcon = \RC\Config::get('desktop', 'icon') ?? '';
                 if ($platform !== 'windows') {
-                    $icon = DesktopIcon::resolve(\RC\Config::get('desktop', 'icon') ?? '', $staged);
+                    $icon = DesktopIcon::resolve($configuredIcon, $staged);
                     $name = $platform === 'macos' ? 'config/desktop_icon.icns' : 'config/desktop_icon.png';
                     $generated[$name] = hash('sha256', $platform === 'macos' ? DesktopIcon::toIcns($icon) : DesktopIcon::toPng($icon));
+                } elseif ($configuredIcon === '' && method_exists(DesktopIcon::class, 'toIco')) {
+                    $icon = DesktopIcon::resolve(null, $staged);
+                    $generated['config/desktop_icon.ico'] = hash('sha256', DesktopIcon::toIco($icon));
                 }
             }
             // Use the native component preparation rules for the expected runtime inventory.

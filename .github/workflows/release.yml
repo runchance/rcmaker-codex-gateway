@@ -107,7 +107,7 @@ jobs:
         with:
           php-version: '8.5'
           update: true
-          extensions: curl, openssl, zip, mbstring
+          extensions: curl, openssl, zip, mbstring, gd
           coverage: none
           ini-values: phar.readonly=0, memory_limit=512M
           tools: composer:v2
