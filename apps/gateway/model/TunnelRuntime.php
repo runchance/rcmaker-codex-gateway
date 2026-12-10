@@ -20,6 +20,7 @@ final class TunnelRuntime
     private const RELEASE_BASE = 'https://github.com/openai/tunnel-client/releases/download/v' . self::VERSION;
     private const MAX_DOWNLOAD_BYTES = 104857600;
     private const DOWNLOAD_TIMEOUT_SECONDS = 1800;
+    private const WINDOWS_PUBLISH_WAIT_SECONDS = 30;
     /** Handle lives only in the dedicated GatewayTunnel worker. API workers never launch a daemon. */
     private static ?array $owned = null;
     private static ?string $ownedConfiguration = null;
@@ -427,27 +428,32 @@ final class TunnelRuntime
             $progress?->__invoke(['stage'=>'fetching_manifest']);
             $sums = self::downloadText($revision, self::RELEASE_BASE . '/SHA256SUMS.txt', 1048576);
             $expected = self::checksumFor($sums, $asset);
-            self::downloadFile($revision, self::RELEASE_BASE . '/' . $asset, $archive, $progress);
-            $progress?->__invoke(['stage'=>'validating']);
-            $actual = hash_file('sha256', $archive);
-            if (!is_string($actual) || !hash_equals($expected, strtolower($actual))) {
-                self::removeFile($archive);
-                throw new GatewayError('TUNNEL_CHECKSUM_MISMATCH', '工具隧道下载文件校验失败。', 502);
+            if (!self::archiveMatches($archive, $expected)) {
+                self::removeFile($archive, true);
+                self::downloadFile($revision, self::RELEASE_BASE . '/' . $asset, $archive, $progress);
+                $progress?->__invoke(['stage'=>'validating']);
+                if (!self::archiveMatches($archive, $expected)) {
+                    self::removeFile($archive);
+                    throw new GatewayError('TUNNEL_CHECKSUM_MISMATCH', '工具隧道下载文件校验失败。', 502);
+                }
             }
             $staged = $binary . '.install-' . getmypid() . '-' . bin2hex(random_bytes(4))
                 . (PHP_OS_FAMILY === 'Windows' ? '.exe' : '');
-            $progress?->__invoke(['stage'=>'extracting']);
-            self::extractBinary($archive, $staged);
-            $progress?->__invoke(['stage'=>'validating']);
-            if (!self::binaryReportsVersion($staged)) {
+            try {
+                $progress?->__invoke(['stage'=>'extracting']);
+                self::extractBinary($archive, $staged);
+                $progress?->__invoke(['stage'=>'validating']);
+                $binaryHash = self::quiet(static fn() => hash_file('sha256', $staged));
+                if (!is_string($binaryHash)) {
+                    throw new GatewayError('TUNNEL_INSTALL_FAILED', '无法校验已解压的工具隧道文件。', 503);
+                }
+                if (!self::binaryReportsVersion($staged)) {
+                    throw new GatewayError('TUNNEL_VERSION_MISMATCH', '下载的工具隧道版本与固定版本不一致。', 502);
+                }
+                $progress?->__invoke(['stage'=>'installing']);
+                self::publishBinary($staged, $binary);
+            } finally {
                 self::removeFile($staged);
-                throw new GatewayError('TUNNEL_VERSION_MISMATCH', '下载的工具隧道版本与固定版本不一致。', 502);
-            }
-            $progress?->__invoke(['stage'=>'installing']);
-            self::removeFile($binary, true);
-            if (!self::moveFile($staged, $binary)) {
-                self::removeFile($staged);
-                throw new GatewayError('TUNNEL_INSTALL_FAILED', '工具隧道无法写入项目 Runtime 目录。', 503);
             }
             if (PHP_OS_FAMILY !== 'Windows') self::quiet(static fn() => chmod($binary, 0700));
             $manifest = [
@@ -455,7 +461,7 @@ final class TunnelRuntime
                 'tunnel_client_version' => self::VERSION,
                 'asset' => $asset,
                 'archive_sha256' => $expected,
-                'binary_sha256' => hash_file('sha256', $binary),
+                'binary_sha256' => $binaryHash,
             ];
             self::atomicWrite($manifestFile, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n");
             self::removeFile($archive);
@@ -464,6 +470,41 @@ final class TunnelRuntime
             if ($locked) flock($lock, LOCK_UN);
             fclose($lock);
         }
+    }
+
+    /** Install the verified file under install.lock, allowing native Windows file holds to clear. */
+    private static function publishBinary(string $staged, string $binary): void
+    {
+        $deadline = hrtime(true) + self::WINDOWS_PUBLISH_WAIT_SECONDS * 1_000_000_000;
+        do {
+            clearstatcache(true, $binary);
+            if (file_exists($binary) || is_link($binary)) {
+                throw new GatewayError('TUNNEL_INSTALL_FAILED', '项目 Runtime 的工具隧道目标路径已被占用。', 503);
+            }
+            if (self::moveFile($staged, $binary, $windowsError)) return;
+            if (!in_array($windowsError, [5, 32, 33], true) || hrtime(true) >= $deadline) break;
+            usleep(100000);
+        } while (hrtime(true) < $deadline);
+
+        $detail = match ($windowsError) {
+            5 => 'Windows 拒绝访问（错误 5）。',
+            32, 33 => 'Windows 文件仍被占用（错误 ' . $windowsError . '）。',
+            null => '',
+            default => 'Windows 错误 ' . $windowsError . '。',
+        };
+        throw new GatewayError('TUNNEL_INSTALL_FAILED',
+            '无法将已校验的工具隧道文件重命名到项目 Runtime 目录。' . $detail, 503);
+    }
+
+    /** Reuse an interrupted download only when it matches the current official checksum. */
+    private static function archiveMatches(string $archive, string $expected): bool
+    {
+        clearstatcache(true, $archive);
+        if (!is_file($archive) || is_link($archive)) return false;
+        $size = self::quiet(static fn() => filesize($archive));
+        if ($size === false || $size < 1 || $size > self::MAX_DOWNLOAD_BYTES) return false;
+        $hash = self::quiet(static fn() => hash_file('sha256', $archive));
+        return is_string($hash) && hash_equals($expected, $hash);
     }
 
     /** Remove interrupted installer/probe files while the caller holds this Runtime's install.lock. */
@@ -884,9 +925,21 @@ final class TunnelRuntime
         }
     }
 
-    private static function moveFile(string $source, string $destination): bool
+    /** Rename a private file and capture only the native Windows status, without local paths. */
+    private static function moveFile(string $source, string $destination, ?int &$windowsError = null): bool
     {
-        return self::quiet(static fn() => rename($source, $destination)) === true;
+        $windowsError = null;
+        set_error_handler(static function (int $severity, string $message) use (&$windowsError): bool {
+            if (PHP_OS_FAMILY === 'Windows' && preg_match('/\(code:\s*(\d+)\)\s*\z/', $message, $matches) === 1) {
+                $windowsError = (int) $matches[1];
+            }
+            return true;
+        });
+        try {
+            return rename($source, $destination) === true;
+        } finally {
+            restore_error_handler();
+        }
     }
 
     private static function safeErrorDetail(\Throwable $error): string
