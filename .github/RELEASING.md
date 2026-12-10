@@ -21,7 +21,7 @@ git push origin v1.0.0
 | macOS | Intel / x86_64 | tar.gz |
 | macOS | Apple Silicon / aarch64 | tar.gz |
 
-Release binaries bundle **PHP 8.6** and use the native `RC\Cli\BuildBinary` from the locked `runchance/rcmaker-php` package. The builder applies the committed component profile and PHP source encryption in a private staging directory. It writes the tag and build mode into that copy of `config/release.php`. Desktop builds select the existing `console` static app.
+Release binaries bundle **PHP 8.6**. The preparation job resolves the latest stable `runchance/rcmaker-php` allowed by the release tag's Composer constraints and shares the resulting lockfile with all ten builds. Each build installs those exact dependencies and restores the tag's lockfile before verifying the source checkout. The native `RC\Cli\BuildBinary` applies the committed component profile and PHP source encryption in a private staging directory. It writes the tag and build mode into that copy of `config/release.php`. Desktop builds select the existing `console` static app.
 
 The build host needs PHP and Composer. The framework downloads the Micro runtime for each target and encrypts the source with its Windows tool. It verifies the executable format and CPU, PHAR signature, source protection, package hashes, and macOS app signature. Windows packages also report their version and extensions through `--version` and `--build-info` before gateway bootstrap. GTK and WebKitGTK are Linux desktop runtime requirements. The publisher verifies the assets after all ten builds pass and publishes the completed Release.
 
@@ -73,7 +73,7 @@ git tag -a v1.0.0 -m "RCMAKER AI Gateway v1.0.0"
 git push origin v1.0.0
 ```
 
-工作流自动生成英文发布说明，并统一在 Windows Server 2025 上并行打包 Windows x64、Linux x64/ARM64、macOS Intel/Apple Silicon 的 CLI 和桌面版。发行包内置 **PHP 8.6**。原生 `RC\Cli\BuildBinary` 使用锁文件中的 `runchance/rcmaker-php`、已提交的组件配置和 PHP 源码加密。构建 tag 和模式写入隔离副本。桌面版选择现有 `console` 静态应用。
+工作流自动生成英文发布说明，并统一在 Windows Server 2025 上并行打包 Windows x64、Linux x64/ARM64、macOS Intel/Apple Silicon 的 CLI 和桌面版。发行包内置 **PHP 8.6**。准备任务按发布标签的 Composer 约束解析最新稳定版 `runchance/rcmaker-php`，十份构建安装同一份锁文件中的依赖，随后恢复标签中的锁文件以校验源码。原生 `RC\Cli\BuildBinary` 应用已提交的组件配置和 PHP 源码加密。构建 tag 和模式写入隔离副本。桌面版选择现有 `console` 静态应用。
 
 构建端准备 PHP 和 Composer。框架下载各目标平台的 Micro，用 Windows 工具加密源码，并检查可执行格式、CPU、PHAR 签名、源码保护、SHA-256 和 macOS 应用签名。Windows 包另通过 `--version` 和 `--build-info` 在网关初始化前查询版本和扩展。GTK 和 WebKitGTK 由 Linux 桌面运行环境提供。十份构建全部通过后，发布器核对附件并公开发布。
 

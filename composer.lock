@@ -59,16 +59,16 @@
         },
         {
             "name": "runchance/rcmaker-php",
-            "version": "v1.2.2",
+            "version": "v1.2.3",
             "source": {
                 "type": "git",
                 "url": "https://github.com/runchance/rcmaker-php.git",
-                "reference": "c26266d4b0ba7fae3562f82f409d8d1a7cda616d"
+                "reference": "835d0aaa55f840efa44d2688efba6c034c856614"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/runchance/rcmaker-php/zipball/c26266d4b0ba7fae3562f82f409d8d1a7cda616d",
-                "reference": "c26266d4b0ba7fae3562f82f409d8d1a7cda616d",
+                "url": "https://api.github.com/repos/runchance/rcmaker-php/zipball/835d0aaa55f840efa44d2688efba6c034c856614",
+                "reference": "835d0aaa55f840efa44d2688efba6c034c856614",
                 "shasum": ""
             },
             "require": {
@@ -191,10 +191,10 @@
             ],
             "support": {
                 "issues": "https://github.com/runchance/rcmaker-php/issues",
-                "source": "https://github.com/runchance/rcmaker-php/tree/v1.2.2"
+                "source": "https://github.com/runchance/rcmaker-php/tree/v1.2.3"
             },
-            "time": "2026-12-03T16:40:45+00:00",
-            "published-time": "2026-12-04T04:12:50+00:00"
+            "time": "2026-12-07T07:08:21+00:00",
+            "published-time": "2026-12-07T07:09:58+00:00"
         },
         {
             "name": "workerman/coroutine",
